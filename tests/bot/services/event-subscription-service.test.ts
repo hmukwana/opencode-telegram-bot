@@ -3,12 +3,15 @@ import { createTestHome } from "../../helpers/test-environment.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bot, Context } from "grammy";
 import type { Event } from "@opencode-ai/sdk/v2";
+import type { OpenCodeEvent } from "@opencode/client";
 import { setRuntimeMode } from "../../../src/runtime/mode.js";
 import { resetSingletonState } from "../../helpers/reset-singleton-state.js";
 import { defined } from "../../helpers/defined.js";
 import { t } from "../../../src/i18n/index.js";
 import { createTestAppContainer } from "../../helpers/app-container.js";
 import type { AppContainer } from "../../../src/app/bootstrap/app-container.js";
+import type { EventCallback } from "../../../src/opencode/events.js";
+import { createV2EventTranslator } from "../../../src/opencode/v2/events.js";
 
 const mocked = vi.hoisted(() => ({
   subscribeToEvents: vi.fn(),
@@ -580,7 +583,8 @@ describe("bot/services/event-subscription-service", () => {
   async function setupService(
     sendDiffFileAttachments: boolean,
     options: {
-      responseStreamingMode?: "edit" | "draft";
+      responseStreamingMode?: import("../../../src/app/types/settings.js").ResponseStreamingMode;
+      outputMode?: import("../../../src/app/types/settings.js").OutputMode;
       showThinkingContent?: boolean;
       showAssistantRunFooter?: boolean;
       startAssistantRun?: boolean;
@@ -604,7 +608,7 @@ describe("bot/services/event-subscription-service", () => {
       title: "Test session",
       directory: "D:/repo",
     });
-    settingsStore.setCompactOutputMode(false);
+    settingsStore.setOutputMode(options.outputMode ?? "full");
     settingsStore.setSendDiffFileAttachments(sendDiffFileAttachments);
     settingsStore.setResponseStreamingMode(options.responseStreamingMode ?? "edit");
     settingsStore.setShowThinkingContent(options.showThinkingContent ?? true);
@@ -631,6 +635,166 @@ describe("bot/services/event-subscription-service", () => {
 
     return { api, summaryAggregator };
   }
+
+  describe("minimal output", () => {
+    const header = t("progress.compact.working_header");
+
+    it.each(["edit", "draft", "off"] as const)(
+      "removes the unchanged marker before the first %s output",
+      async (responseStreamingMode) => {
+        const { api, summaryAggregator } = await setupService(true, {
+          outputMode: "minimal",
+          responseStreamingMode,
+          showAssistantRunFooter: false,
+        });
+        useTrackerFakeTimers();
+        emitThinkingPart(summaryAggregator, "Thinking privately");
+        emitBashTool(summaryAggregator, "running");
+        emitWriteTool(summaryAggregator, "running");
+        emitWriteTool(summaryAggregator, "completed");
+        emitTodoTool(summaryAggregator, { todos: [{ content: "private todo", status: "pending" }] });
+        await flushPendingDispatch();
+        await vi.advanceTimersByTimeAsync(25_000);
+        expect(collectSentTexts(api)).toEqual([header]);
+        expect(api.sendDocument).not.toHaveBeenCalled();
+
+        emitAssistantTextPart(summaryAggregator, "First answer");
+        await flushPendingDispatch();
+        if (responseStreamingMode === "off") {
+          expect(collectSentTexts(api)).toEqual([header]);
+          expect(api.deleteMessage).not.toHaveBeenCalled();
+          emitAssistantCompleted(summaryAggregator);
+          await flushPendingDispatch();
+        }
+
+        const transport = responseStreamingMode === "draft" ? api.sendMessageDraft : api.sendMessage;
+        const replyCall = defined(
+          transport.mock.invocationCallOrder[responseStreamingMode === "draft" ? 0 : 1],
+        );
+        expect(api.deleteMessage).toHaveBeenCalledExactlyOnceWith(42, 100);
+        expect(api.deleteMessage.mock.invocationCallOrder[0]).toBeLessThan(replyCall);
+      },
+    );
+
+    it("ignores later text of a shown reply but opens a fresh marker after completion", async () => {
+      const { api, summaryAggregator } = await setupService(false, {
+        outputMode: "minimal",
+        showAssistantRunFooter: false,
+      });
+      useTrackerFakeTimers();
+      emitAssistantTextPart(summaryAggregator, "First");
+      await flushPendingDispatch();
+      emitAssistantTextPart(summaryAggregator, "First answer continues");
+      emitBashTool(summaryAggregator, "running", { callId: "after-preview" });
+      await flushPendingDispatch();
+      expect(collectSentTexts(api).filter((text) => text === header)).toEqual([header]);
+
+      emitAssistantCompleted(summaryAggregator);
+      await flushPendingDispatch();
+      emitAssistantMessage(summaryAggregator, "message-2");
+      emitThinkingPart(summaryAggregator, "New work", "message-2");
+      await flushPendingDispatch();
+      expect(collectSentTexts(api).filter((text) => text === header)).toEqual([header, header]);
+
+      emitSessionIdle(summaryAggregator);
+      await flushPendingDispatch();
+      expect(api.deleteMessage).toHaveBeenCalledTimes(2);
+    });
+
+    it("removes the marker before an attachment-only reply", async () => {
+      const { api, summaryAggregator } = await setupService(false, {
+        outputMode: "minimal",
+        responseStreamingMode: "off",
+        showAssistantRunFooter: false,
+      });
+      useTrackerFakeTimers();
+      emitAssistantTextPart(summaryAggregator, "[](only.bin)");
+      await flushPendingDispatch();
+      expect(collectSentTexts(api)).toEqual([header]);
+      expect(api.deleteMessage).not.toHaveBeenCalled();
+
+      emitAssistantCompleted(summaryAggregator);
+      await flushPendingDispatch();
+
+      expect(collectSentTexts(api)).toEqual([header]);
+      expect(api.deleteMessage).toHaveBeenCalledExactlyOnceWith(42, 100);
+      expect(api.sendDocument).toHaveBeenCalledExactlyOnceWith(
+        42,
+        expect.anything(),
+        { caption: "only.bin", disable_notification: true },
+      );
+      expect(api.deleteMessage.mock.invocationCallOrder[0]).toBeLessThan(
+        defined(api.sendDocument.mock.invocationCallOrder[0]),
+      );
+    });
+
+    it("removes the marker on a terminal error without replacing the existing notice", async () => {
+      const { api, summaryAggregator } = await setupService(true, { outputMode: "minimal" });
+      useTrackerFakeTimers();
+      emitThinkingPart(summaryAggregator, "Thinking");
+      await flushPendingDispatch();
+      summaryAggregator.processEvent({
+        type: "session.error",
+        properties: {
+          sessionID: "session-1",
+          error: { name: "UnknownError", data: { message: "test failure" } },
+        },
+      } as unknown as Event);
+      await flushPendingDispatch();
+
+      expect(api.deleteMessage).toHaveBeenCalledExactlyOnceWith(42, 100);
+      expect(collectSentTexts(api)).toEqual([
+        header,
+        t("bot.session_error", { message: "test failure" }),
+      ]);
+    });
+
+    it("closes for a visible question and waits for fresh work after queued prompts settle", async () => {
+      const { api, summaryAggregator } = await setupService(false, { outputMode: "minimal" });
+      const { interactionManager, permissionManager } = activeContainer;
+      useTrackerFakeTimers();
+      emitThinkingPart(summaryAggregator, "Planning");
+      await flushPendingDispatch();
+
+      emitQuestionAsked(summaryAggregator, "question-1");
+      await flushPendingDispatch();
+      expect(interactionManager.getSnapshot()?.kind).toBe("question");
+      expect(api.deleteMessage).toHaveBeenCalledExactlyOnceWith(42, 100);
+      emitPermissionAsked(summaryAggregator, "perm-1");
+      emitBashTool(summaryAggregator, "running", { callId: "while-question-visible" });
+      await flushPendingDispatch();
+      expect(permissionManager.isActive()).toBe(false);
+      expect(collectSentTexts(api).filter((text) => text === header)).toEqual([header]);
+
+      emitQuestionSettled(summaryAggregator, "question.replied", "question-1");
+      await flushPendingDispatch();
+      expect(permissionManager.isActive()).toBe(true);
+      emitPermissionReplied(summaryAggregator, "perm-1");
+      await flushPendingDispatch();
+      expect(collectSentTexts(api).filter((text) => text === header)).toEqual([header]);
+
+      emitBashTool(summaryAggregator, "running", { callId: "fresh-after-prompts" });
+      await flushPendingDispatch();
+      expect(collectSentTexts(api).filter((text) => text === header)).toEqual([header, header]);
+    });
+
+    it.each(["minimal", "compact", "full"] as const)(
+      "routes orphan live V2 tool activity only to Minimal (%s)",
+      async (outputMode) => {
+        const { api } = await setupService(false, { outputMode });
+        const route = defined(mocked.subscribeToEvents.mock.lastCall?.[1]);
+        const event = (sessionID: string) => ({
+          event: { type: "tool.live_activity", properties: { sessionID, callID: "known-live" } },
+        });
+        route(event("other-session"));
+        expect(api.sendMessage).not.toHaveBeenCalled();
+
+        route(event("session-1"));
+        route(event("session-1"));
+        expect(collectSentTexts(api)).toEqual(outputMode === "minimal" ? [header] : []);
+      },
+    );
+  });
 
   it("sends write tool output as a document attachment when diff files are enabled", async () => {
     const { api, summaryAggregator } = await setupService(true);
@@ -1018,7 +1182,7 @@ describe("bot/services/event-subscription-service", () => {
     it("does not send compact progress after the session goes idle", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1032,7 +1196,7 @@ describe("bot/services/event-subscription-service", () => {
     it("adds the duration to the compact progress line", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       // Let the settings write finish before the clock is faked, otherwise it
       // races with the temp home cleanup in afterEach.
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1108,7 +1272,7 @@ describe("bot/services/event-subscription-service", () => {
     it("times the task tool in compact mode, where no subagent card exists", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1125,7 +1289,7 @@ describe("bot/services/event-subscription-service", () => {
     it("names the most recently started of parallel launches in compact mode", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1148,7 +1312,7 @@ describe("bot/services/event-subscription-service", () => {
     it("falls back to the still-running bash after parallel reads finish in compact mode", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1169,7 +1333,7 @@ describe("bot/services/event-subscription-service", () => {
     it("lets a new compact tool take the line and returns to the remaining one with its timer", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1192,7 +1356,7 @@ describe("bot/services/event-subscription-service", () => {
     it("shows the most recently started still-running tool in compact mode", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1209,7 +1373,7 @@ describe("bot/services/event-subscription-service", () => {
     it("leaves the finished tool on the compact line once nothing is still running", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1227,7 +1391,7 @@ describe("bot/services/event-subscription-service", () => {
     it("treats an error sibling like a finish and falls back to the still-running tool", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1245,7 +1409,7 @@ describe("bot/services/event-subscription-service", () => {
     it("applies the same compact fallback when a task tool runs beside bash", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1265,7 +1429,7 @@ describe("bot/services/event-subscription-service", () => {
     it("keeps the running compact tool on the line when thinking or writing arrives", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1285,7 +1449,7 @@ describe("bot/services/event-subscription-service", () => {
     it("shows a detail-less running sibling instead of a finished compact tool", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1304,7 +1468,7 @@ describe("bot/services/event-subscription-service", () => {
     it("does not leave a finished compact tool on the line when only a detail-less sibling remains", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1322,7 +1486,7 @@ describe("bot/services/event-subscription-service", () => {
     it("does not let an older compact tool steal the line on a later running update", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1341,7 +1505,7 @@ describe("bot/services/event-subscription-service", () => {
     it("shows the existing duration bucket when falling back after ten minutes", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1502,7 +1666,7 @@ describe("bot/services/event-subscription-service", () => {
     async function setupCompact(): Promise<Awaited<ReturnType<typeof setupService>>> {
       const setup = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
       useTrackerFakeTimers();
       return setup;
@@ -1651,7 +1815,7 @@ describe("bot/services/event-subscription-service", () => {
     it("shows thinking on the progress message before any tool runs", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1666,7 +1830,7 @@ describe("bot/services/event-subscription-service", () => {
     it("shows writing on the progress message when the model writes first", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1679,7 +1843,7 @@ describe("bot/services/event-subscription-service", () => {
     it("reuses the thinking message for a later tool and then writing", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1708,7 +1872,7 @@ describe("bot/services/event-subscription-service", () => {
     it("deletes the progress message on idle when delete on finish is on", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       settingsStore.setDeleteCompactProgressOnFinish(true);
       await new Promise((resolve) => setTimeout(resolve, 50));
 
@@ -1724,7 +1888,7 @@ describe("bot/services/event-subscription-service", () => {
     it("finalizes a second run while the first card is still being finalized", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       let nextMessageId = 100;
@@ -1764,7 +1928,7 @@ describe("bot/services/event-subscription-service", () => {
     it("closes the card when a reply is delivered and opens a new one for the next stretch", async () => {
       const { api, summaryAggregator } = await setupService(false, { startAssistantRun: true });
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1814,7 +1978,7 @@ describe("bot/services/event-subscription-service", () => {
     it("does not edit the open card with activity that arrives before the reply close runs", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1845,7 +2009,7 @@ describe("bot/services/event-subscription-service", () => {
     it("does not send a second copy of a reply after compact delivery", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1865,7 +2029,7 @@ describe("bot/services/event-subscription-service", () => {
     it("removes the mid-run card when delete on finish is on", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       settingsStore.setDeleteCompactProgressOnFinish(true);
       await new Promise((resolve) => setTimeout(resolve, 50));
 
@@ -1892,7 +2056,7 @@ describe("bot/services/event-subscription-service", () => {
     it("leaves the card live when the question prompt fails to send", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1918,7 +2082,7 @@ describe("bot/services/event-subscription-service", () => {
     it("edits the progress message to the finished summary on idle when delete on finish is off", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1935,7 +2099,7 @@ describe("bot/services/event-subscription-service", () => {
     it("removes a card with nothing to count on idle when delete on finish is off", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1953,7 +2117,7 @@ describe("bot/services/event-subscription-service", () => {
     it("counts a call that failed after it was seen running", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -1970,7 +2134,7 @@ describe("bot/services/event-subscription-service", () => {
     it("does not carry a call of an aborted run onto the next run's card", async () => {
       const { api, summaryAggregator } = await setupService(false);
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
 
       useTrackerFakeTimers();
@@ -2004,6 +2168,185 @@ describe("bot/services/event-subscription-service", () => {
   });
 
   describe("background operations", () => {
+    function v2Events() {
+      const translate = createV2EventTranslator();
+      const receive = mocked.subscribeToEvents.mock.calls.at(-1)?.[1] as EventCallback;
+      let eventId = 0;
+      const emit = (type: string, data: Record<string, unknown>) => {
+        for (const { payload, directory } of translate({
+          id: `v2-event-${++eventId}`,
+          type,
+          data,
+          created: Date.now(),
+          location: { directory: "D:/repo" },
+        } as unknown as OpenCodeEvent)) {
+          receive({ event: payload, directory: defined(directory) });
+        }
+      };
+      return emit;
+    }
+
+    function startV2Task(
+      emit: ReturnType<typeof v2Events>,
+      base: Record<string, string>,
+      task: string,
+    ) {
+      emit("session.tool.input.started", { ...base, name: "subagent" });
+      emit("session.tool.called", { ...base, input: { agent: "explore", description: task } });
+    }
+
+    function returnV2Task(
+      emit: ReturnType<typeof v2Events>,
+      base: Record<string, string>,
+      childId: string,
+      status: "running" | "completed",
+    ) {
+      emit("session.tool.success", { ...base, content: [], metadata: { sessionID: childId, status } });
+    }
+
+    const rootTask = { sessionID: "session-1", assistantMessageID: "message-1", id: "root-call" };
+
+    it.each([false, true])(
+      "keeps an implicitly background V2 task on its original Compact card (delete: %s)",
+      async (deleteProgress) => {
+        const { api, summaryAggregator } = await setupService(false, {
+          startAssistantRun: true,
+          outputMode: "compact",
+        });
+        const settingsStore = await import("../../../src/app/stores/settings-store.js");
+        settingsStore.setDeleteCompactProgressOnFinish(deleteProgress);
+        useTrackerFakeTimers();
+        const emit = v2Events();
+        startV2Task(emit, rootTask, "Check the launch");
+        returnV2Task(emit, rootTask, "child-session-1", "running");
+        await flushPendingDispatch();
+        expect(api.sendMessage).toHaveBeenCalledWith(
+          42,
+          "⏳ Working\n🤖 Running Task: Check the launch",
+          expect.anything(),
+        );
+
+        if (deleteProgress) {
+          emitQuestionAsked(summaryAggregator, "q-bg");
+          await flushPendingDispatch();
+          expect(collectSentTexts(api)).toContainEqual(
+            expect.stringContaining("Which option for q-bg?"),
+          );
+          expect(api.deleteMessage).not.toHaveBeenCalledWith(42, 100);
+          emitQuestionSettled(summaryAggregator, "question.replied", "q-bg");
+          await flushPendingDispatch();
+        }
+        emitAssistantTextPart(summaryAggregator, "The parent replied.");
+        emitAssistantCompleted(summaryAggregator);
+        await flushPendingDispatch();
+        emit("session.execution.succeeded", { sessionID: "session-1" });
+        await flushPendingDispatch();
+        expect(collectSentTexts(api)).toContain("The parent replied.");
+        expect(collectSentTexts(api)).toContainEqual(
+          expect.stringContaining("🧠 test-provider/test-model"),
+        );
+        expect(collectSentTexts(api)).not.toContain("✅ tools: 1");
+        const edits = () => api.editMessageText.mock.calls.filter((call) => call[1] === 100);
+        expect(String(edits().at(-1)?.[2])).toMatch(/Running Task: Check the launch · 🕒 /);
+
+        if (!deleteProgress) {
+          emit("session.execution.started", { sessionID: "session-1" });
+          emitReadTool(summaryAggregator, "running", { callId: "new-read", filePath: "new.txt" });
+          await flushPendingDispatch();
+          emitReadTool(summaryAggregator, "completed", { callId: "new-read", filePath: "new.txt" });
+          emit("session.execution.succeeded", { sessionID: "session-1" });
+          await flushPendingDispatch();
+          expect(
+            api.editMessageText.mock.calls.some(
+              (call) => call[1] !== 100 && call[2] === "✅ reads: 1",
+            ),
+          ).toBe(true);
+        }
+
+        emit("session.execution.succeeded", { sessionID: "child-session-1" });
+        emit("session.execution.succeeded", { sessionID: "child-session-1" });
+        await flushPendingDispatch();
+        if (deleteProgress) {
+          expect(api.deleteMessage.mock.calls.filter((call) => call[1] === 100)).toHaveLength(1);
+          expect(collectSentTexts(api)).not.toContain("✅ tools: 1");
+        } else {
+          expect(edits().filter((call) => call[2] === "✅ tools: 1")).toHaveLength(1);
+          expect(edits().at(-1)?.[2]).toBe("✅ tools: 1");
+          expect(collectSentTexts(api)).not.toContain("✅ reads: 1, tools: 1");
+        }
+      },
+    );
+
+    it.each(["compact", "full"] as const)(
+      "keeps one %s progress surface while nested V2 tasks survive an interrupted turn",
+      async (outputMode) => {
+        const { api, summaryAggregator } = await setupService(false, { outputMode });
+        useTrackerFakeTimers();
+        const emit = v2Events();
+        startV2Task(emit, rootTask, "Parent subagent");
+        emitSubagentStart(summaryAggregator);
+        const childSession = { sessionID: "child-session-1", assistantMessageID: "child-message-1" };
+        emit("session.tool.progress", {
+          ...rootTask,
+          metadata: { sessionID: childSession.sessionID },
+        });
+        await flushPendingDispatch();
+
+        for (const id of ["first", "second"]) {
+          const nestedTask = { ...childSession, id };
+          startV2Task(emit, nestedTask, `Wait ${id}`);
+          emit("session.created", {
+            parentID: childSession.sessionID,
+            sessionID: `${id}-nested`,
+            location: { directory: "D:/repo" },
+            title: `Wait ${id}`,
+          });
+          returnV2Task(emit, nestedTask, `${id}-nested`, "running");
+        }
+        emit("session.execution.interrupted", { sessionID: childSession.sessionID, reason: "user" });
+        returnV2Task(emit, rootTask, childSession.sessionID, "completed");
+        await interruptRun(summaryAggregator);
+
+        expect(activeService?.countBackgroundOperations("session-1")).toBe(1);
+        const edits = () => api.editMessageText.mock.calls.filter((call) => call[1] === 100);
+        expect(String(edits().at(-1)?.[2])).toMatch(/Running Task: Wait second · 🕒 /);
+        expect(api.sendMessage).toHaveBeenCalledTimes(1);
+
+        emit("session.execution.succeeded", { sessionID: "second-nested" });
+        await flushPendingDispatch();
+        expect(activeService?.countBackgroundOperations("session-1")).toBe(1);
+        expect(String(edits().at(-1)?.[2])).toMatch(/Running Task: Wait first · 🕒 /);
+
+        emit("session.execution.succeeded", { sessionID: "first-nested" });
+        await flushPendingDispatch();
+        expect(activeService?.countBackgroundOperations("session-1")).toBe(0);
+        expect(String(edits().at(-1)?.[2])).toMatch(
+          outputMode === "compact" ? /^✅ tools: 1$/ : /⏹ Interrupted · 🕒 /,
+        );
+        expect(api.sendMessage).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("does not reopen Minimal progress when V2 promotes a returned launch", async () => {
+      const { api, summaryAggregator } = await setupService(false, { outputMode: "minimal" });
+      useTrackerFakeTimers();
+      const emit = v2Events();
+      startV2Task(emit, rootTask, "Background check");
+      await flushPendingDispatch();
+      expect(collectSentTexts(api)).toContain("⏳ Working");
+
+      emitAssistantTextPart(summaryAggregator, "The parent replied.");
+      emitAssistantCompleted(summaryAggregator);
+      await flushPendingDispatch();
+      expect(api.deleteMessage).toHaveBeenCalledWith(42, 100);
+      returnV2Task(emit, rootTask, "child-session-1", "running");
+      emit("session.execution.succeeded", { sessionID: "child-session-1" });
+      await flushPendingDispatch();
+
+      expect(collectSentTexts(api).filter((text) => text === "⏳ Working")).toHaveLength(1);
+      expect(collectSentTexts(api).some((text) => text.includes("Background check"))).toBe(false);
+    });
+
     function emitBackgroundBash(
       summaryAggregator: { processEvent(event: Event): void },
       status: "running" | "completed",
@@ -2051,7 +2394,7 @@ describe("bot/services/event-subscription-service", () => {
 
     async function useCompactMode(): Promise<void> {
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
@@ -2500,9 +2843,9 @@ describe("bot/services/event-subscription-service", () => {
     expect(defined(api.sendMessage.mock.calls[0]?.[1])).toBe("Final answer");
   });
 
-  it("notifies the final draft response when assistant run footer is disabled", async () => {
+  it.each(["draft", "off"] as const)("notifies the final %s response when the footer is disabled", async (mode) => {
     const { api, summaryAggregator } = await setupService(true, {
-      responseStreamingMode: "draft",
+      responseStreamingMode: mode,
       showAssistantRunFooter: false,
       startAssistantRun: true,
     });
@@ -2522,9 +2865,9 @@ describe("bot/services/event-subscription-service", () => {
     expect(api.sendMessageDraft).not.toHaveBeenCalled();
   });
 
-  it("keeps the final draft response silent when assistant run footer is enabled", async () => {
+  it.each(["draft", "off"] as const)("keeps the final %s response silent when the footer is enabled", async (mode) => {
     const { api, summaryAggregator } = await setupService(true, {
-      responseStreamingMode: "draft",
+      responseStreamingMode: mode,
       showAssistantRunFooter: true,
       startAssistantRun: true,
     });
@@ -2547,6 +2890,43 @@ describe("bot/services/event-subscription-service", () => {
     expect(defined(api.sendMessage.mock.calls[1]?.[1])).toContain("test-provider/test-model");
     expect(api.sendMessageDraft).not.toHaveBeenCalled();
   });
+
+  it.each(["question", "permission"] as const)(
+    "shows a %s without releasing an unfinished Off reply or its file",
+    async (interaction) => {
+      const { api, summaryAggregator } = await setupService(false, {
+        responseStreamingMode: "off",
+      });
+      const settings = await import("../../../src/app/stores/settings-store.js");
+      settings.setOutputMode(interaction === "question" ? "compact" : "full");
+      emitAssistantTextPart(summaryAggregator, "[Report](report.txt)");
+      const prompt = interaction === "question" ? "Which option for q-off?" : "D:/shared/*";
+      if (interaction === "question") {
+        emitQuestionAsked(summaryAggregator, "q-off");
+      } else {
+        emitPermissionAsked(summaryAggregator, "perm-off");
+      }
+
+      const sentTexts = () => api.sendMessage.mock.calls.map((call) => String(call[1]));
+      await vi.waitFor(() => expect(sentTexts().some((text) => text.includes(prompt))).toBe(true), {
+        timeout: 3000,
+      });
+      expect(sentTexts()).not.toContain("Report");
+      expect(api.sendDocument).not.toHaveBeenCalled();
+      expect(api.sendMessageDraft).not.toHaveBeenCalled();
+      expect(mocked.sendTtsResponseForSession).not.toHaveBeenCalled();
+
+      emitAssistantCompleted(summaryAggregator);
+      await vi.waitFor(() => expect(mocked.sendTtsResponseForSession).toHaveBeenCalledOnce(), {
+        timeout: 3000,
+      });
+      expect(sentTexts().indexOf("Report")).toBeGreaterThan(
+        sentTexts().findIndex((text) => text.includes(prompt)),
+      );
+      expect(api.sendDocument).toHaveBeenCalledOnce();
+      expect(mocked.sendTtsResponseForSession.mock.calls[0]?.[0].text).toBe("[Report](report.txt)");
+    },
+  );
 
   describe("draft text before a question or permission prompt", () => {
     it.each(["draft", "edit"] as const)("does not retry a failed early file reply or upload its documents (%s)", async (mode) => {
@@ -2814,7 +3194,7 @@ describe("bot/services/event-subscription-service", () => {
         responseStreamingMode: "draft",
       });
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
-      settingsStore.setCompactOutputMode(true);
+      settingsStore.setOutputMode("compact");
 
       await streamDraft(api, summaryAggregator, "Analysis");
       emitQuestionAsked(summaryAggregator, "q1");
@@ -3533,7 +3913,7 @@ describe("bot/services/event-subscription-service", () => {
       import("../../../src/app/stores/settings-store.js"),
       import("../../../src/i18n/index.js"),
     ]);
-    settingsStore.setCompactOutputMode(true);
+    settingsStore.setOutputMode("compact");
     const { questionManager } = getInteractionManagers();
     const waitingPermissionText = t("progress.compact.waiting_permission");
     const hasText = (fragment: string): boolean =>
@@ -3756,7 +4136,7 @@ describe("bot/services/event-subscription-service", () => {
       async function setupCompact(): Promise<Awaited<ReturnType<typeof setupService>>> {
         const setup = await setupService(false);
         const settingsStore = await import("../../../src/app/stores/settings-store.js");
-        settingsStore.setCompactOutputMode(true);
+        settingsStore.setOutputMode("compact");
         await new Promise((resolve) => setTimeout(resolve, 50));
         useTrackerFakeTimers();
         return setup;

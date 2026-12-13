@@ -197,7 +197,7 @@ describe("bot/services/event-subscription-service lost run", () => {
       import("../../../src/app/services/session-service.js"),
     ]);
     sessionService.setCurrentSession({ id: "session-1", title: "Test", directory: "D:/repo" });
-    settingsStore.setCompactOutputMode(false);
+    settingsStore.setOutputMode("full");
     settingsStore.setShowAssistantRunFooter(true);
 
     const fake = createFakeBot();
@@ -254,6 +254,46 @@ describe("bot/services/event-subscription-service lost run", () => {
     const sentBefore = collectSentTexts(api).length;
     await vi.advanceTimersByTimeAsync(120_000);
     expect(collectSentTexts(api)).toHaveLength(sentBefore);
+  });
+
+  it("ends a lost V2 run with only a buffered Off reply and never publishes its text", async () => {
+    const settingsStore = await import("../../../src/app/stores/settings-store.js");
+    settingsStore.setResponseStreamingMode("off");
+    const { assistantRunState, foregroundSessionState, summaryAggregator } = container;
+    assistantRunState.clearRun("session-1", "no_reply_or_tool_seen");
+    foregroundSessionState.markBusy("session-1", "D:/repo");
+    const info = { id: "off-reply", sessionID: "session-1", role: "assistant" };
+    summaryAggregator.processEvent({
+      type: "message.updated",
+      properties: { info: { ...info, time: { created: 1 } } },
+    } as unknown as Event);
+    summaryAggregator.processEvent({
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "off-text",
+          sessionID: info.sessionID,
+          messageID: info.id,
+          type: "text",
+          text: "Unfinished reply lost with the server",
+        },
+      },
+    } as unknown as Event);
+
+    const ending = service!.endRunLostWithServer("opencode_restarted");
+    await settle();
+    await ending;
+
+    expect(foregroundSessionState.isBusy()).toBe(false);
+    summaryAggregator.processEvent({
+      type: "message.updated",
+      properties: { info: { ...info, time: { created: 1, completed: 2 } } },
+    } as unknown as Event);
+    await settle();
+
+    expect(api.sendRichMessage).not.toHaveBeenCalled();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+    expect(api.sendMessageDraft).not.toHaveBeenCalled();
   });
 
   it("finishes ending the lines before it resolves, so a reset right after loses nothing", async () => {
@@ -365,6 +405,45 @@ describe("bot/services/event-subscription-service lost run", () => {
 
     expect(lastCardText(api).split("\n").at(-1)).toMatch(/^⏹ Interrupted · 🕒 \d+m/);
   });
+
+  it.each([
+    { serverRestarted: true, mixed: false, finalEdit: ["✅ tools: 1"] },
+    { serverRestarted: true, mixed: true, finalEdit: ["✅ commands: 1, tools: 1"] },
+    { serverRestarted: false, mixed: false, finalEdit: [] },
+  ])(
+    "only closes parked Compact task progress on a confirmed restart ($serverRestarted, mixed: $mixed)",
+    async ({ serverRestarted, mixed, finalEdit }) => {
+      const settingsStore = await import("../../../src/app/stores/settings-store.js");
+      settingsStore.setOutputMode("compact");
+      if (mixed) {
+        emitTool(container, "bash", "running", "call-background-command", {
+          command: "npm test",
+          background: true,
+        });
+      }
+      startSubagent(container, true);
+      await settle();
+      container.summaryAggregator.processEvent({
+        type: "session.idle",
+        properties: { sessionID: "session-1" },
+      } as unknown as Event);
+      await settle();
+      container.assistantRunState.clearRun("session-1", "test");
+      expect(collectSentTexts(api).at(-1)).toMatch(/Running Task: slow sleeper · 🕒 /);
+      const editsBefore = api.editMessageText.mock.calls.length;
+      const onReconnect = mocked.subscribeToEvents.mock.calls.at(-1)?.[2] as (info: {
+        serverRestarted: boolean;
+      }) => void;
+
+      onReconnect({ serverRestarted });
+      await settle();
+
+      expect(api.editMessageText.mock.calls.slice(editsBefore).map((call) => call[2])).toEqual(
+        finalEdit,
+      );
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("does nothing to the chat when nothing of the session runs", async () => {
     container.assistantRunState.clearRun("session-1", "test");

@@ -34,8 +34,8 @@ const mocked = vi.hoisted(() => ({
   keyboardUpdateAgentMock: vi.fn(),
   keyboardUpdateModelMock: vi.fn(),
   keyboardUpdateContextMock: vi.fn(),
+  keyboardSendKeyboardUpdateMock: vi.fn().mockResolvedValue(undefined),
   applySessionSettingsMock: vi.fn(),
-  pinnedGetStateMock: vi.fn(),
   pinnedOnModelChangeMock: vi.fn(),
   getStoredModelMock: vi.fn(() => ({
     providerID: "opencode-go",
@@ -50,8 +50,8 @@ const mocked = vi.hoisted(() => ({
   attachToSessionMock: vi.fn(),
   ensureEventSubscriptionMock: vi.fn(),
   switchToProjectMock: vi.fn(
-    async (_ctx: unknown, project: { id: string; worktree: string; name?: string }) => {
-      mocked.currentProject = project;
+    async (_ctx: unknown, project: { id: string; worktree: string; name?: string } | undefined) => {
+      mocked.currentProject = project ?? null;
       return { inline_keyboard: [] };
     },
   ),
@@ -72,7 +72,7 @@ vi.mock("../../../src/opencode/client.js", () => ({
 }));
 
 vi.mock("../../../src/app/stores/settings-store.js", () => ({
-  getCurrentProject: vi.fn(() => mocked.currentProject),
+  getCurrentProject: vi.fn(() => mocked.currentProject ?? undefined),
   getCurrentSession: vi.fn(() => mocked.currentSession),
   getSessionReplyReadState: vi.fn(() => undefined),
 }));
@@ -212,10 +212,10 @@ function createDeps() {
       updateAgent: mocked.keyboardUpdateAgentMock,
       updateModel: mocked.keyboardUpdateModelMock,
       updateContext: mocked.keyboardUpdateContextMock,
+      sendKeyboardUpdate: mocked.keyboardSendKeyboardUpdateMock,
     } as never,
-    pinnedMessageManager: {
-      getState: mocked.pinnedGetStateMock,
-      onModelChange: mocked.pinnedOnModelChangeMock,
+    sessionMetricsManager: {
+      refreshContextLimit: mocked.pinnedOnModelChangeMock,
     } as never,
     bot: { api: {} } as Bot<Context>,
   };
@@ -264,8 +264,6 @@ describe("bot/commands/sessions", () => {
     mocked.keyboardUpdateContextMock.mockReset();
     mocked.applySessionSettingsMock.mockReset();
     mocked.applySessionSettingsMock.mockResolvedValue(false);
-    mocked.pinnedGetStateMock.mockReset();
-    mocked.pinnedGetStateMock.mockReturnValue({ sessionId: null, messageId: null });
     mocked.pinnedOnModelChangeMock.mockReset();
     mocked.pinnedOnModelChangeMock.mockResolvedValue(undefined);
     mocked.resolveProjectAgentMock.mockReset();
@@ -281,6 +279,7 @@ describe("bot/commands/sessions", () => {
       restoredPermissions: 0,
     });
     mocked.ensureEventSubscriptionMock.mockReset();
+    mocked.keyboardSendKeyboardUpdateMock.mockResolvedValue(undefined);
     mocked.switchToProjectMock.mockClear();
     safeBackgroundTaskMock.mockReset();
   });
@@ -1129,7 +1128,7 @@ describe("bot/commands/sessions", () => {
     );
   });
 
-  describe("redrawing the dashboard after the pull", () => {
+  describe("refreshing keyboard context after the pull", () => {
     async function selectSessionOne(): Promise<void> {
       mocked.sessionGetMock.mockResolvedValueOnce({ data: createSession(0), error: null });
       startInteractionForTest(container.interactionManager, {
@@ -1141,8 +1140,8 @@ describe("bot/commands/sessions", () => {
       await handleSessionSelect(createCallbackContext("session:session-1", 456), createDeps());
     }
 
-    it("redraws the dashboard of the re-selected session when the pull changed the model", async () => {
-      mocked.pinnedGetStateMock.mockReturnValue({ sessionId: "session-1", messageId: 999 });
+    it("refreshes the limit of the re-selected session when the pull changed the model", async () => {
+      mocked.currentSession = { id: "session-1", title: "Session 1", directory: "/test" };
       mocked.applySessionSettingsMock.mockResolvedValue(true);
 
       await selectSessionOne();
@@ -1153,8 +1152,8 @@ describe("bot/commands/sessions", () => {
       );
     });
 
-    it("leaves the dashboard of the re-selected session alone when the model did not change", async () => {
-      mocked.pinnedGetStateMock.mockReturnValue({ sessionId: "session-1", messageId: 999 });
+    it("does not refresh the limit of the re-selected session when the model did not change", async () => {
+      mocked.currentSession = { id: "session-1", title: "Session 1", directory: "/test" };
 
       await selectSessionOne();
 
@@ -1162,7 +1161,7 @@ describe("bot/commands/sessions", () => {
     });
 
     it("leaves a switch to another session to the attach", async () => {
-      mocked.pinnedGetStateMock.mockReturnValue({ sessionId: "session-other", messageId: 999 });
+      mocked.currentSession = { id: "session-other", title: "Other", directory: "/test" };
       mocked.applySessionSettingsMock.mockResolvedValue(true);
 
       await selectSessionOne();
@@ -1226,10 +1225,7 @@ describe("bot/commands/sessions", () => {
     const handled = await handleBackgroundSessionOpen(ctx, createDeps());
 
     expect(handled).toBe(true);
-    expect(mocked.sessionGetMock).toHaveBeenCalledWith({
-      sessionID: "session-1",
-      directory: "/repo",
-    });
+    expect(mocked.sessionGetMock).toHaveBeenCalledExactlyOnceWith({ sessionID: "session-1" });
     expect(mocked.setCurrentSessionMock).toHaveBeenCalledWith({
       id: "session-1",
       title: "Session 1",
@@ -1424,7 +1420,6 @@ describe("bot/commands/sessions", () => {
       error: null,
     });
     mocked.attachToSessionMock.mockRejectedValueOnce(new Error("follow failed"));
-    const restoreTracker = vi.spyOn(container.backgroundSessionTracker, "restore");
 
     const ctx = createCallbackContext("background-session:a:session-1", 456);
     const handled = await handleBackgroundSessionOpen(ctx, createDeps());
@@ -1440,7 +1435,6 @@ describe("bot/commands/sessions", () => {
       modelID: "deepseek-v4-flash",
       variant: "default",
     });
-    expect(restoreTracker).toHaveBeenCalledOnce();
     expect(mocked.setCurrentSessionMock).toHaveBeenLastCalledWith({
       id: "session-b",
       title: "Session B",
@@ -1458,21 +1452,47 @@ describe("bot/commands/sessions", () => {
     });
   });
 
-  it("keeps the select-project-first hint when no project is selected", async () => {
+  it("opens an old notification in the source worktree when no project is selected", async () => {
     mocked.currentProject = null;
+    mocked.sessionGetMock.mockResolvedValue({
+      data: { ...createSession(0), directory: "/trees/feature", projectID: "project-a" },
+    });
 
-    const ctx = createCallbackContext("background-session:a:session-1", 456);
+    const ctx = createCallbackContext("background-session:session-1", 456);
     const handled = await handleBackgroundSessionOpen(ctx, createDeps());
 
     expect(handled).toBe(true);
-    expect(mocked.sessionGetMock).not.toHaveBeenCalled();
-    expect(mocked.switchToProjectMock).not.toHaveBeenCalled();
-    expect(mocked.setCurrentSessionMock).not.toHaveBeenCalled();
-    expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({
-      text: t("sessions.select_project_first"),
-      show_alert: true,
+    expect(mocked.sessionGetMock).toHaveBeenNthCalledWith(1, { sessionID: "session-1" });
+    expect(mocked.currentProject).toEqual({
+      id: "project-a",
+      name: "/trees/feature",
+      worktree: "/trees/feature",
     });
+    expect(mocked.setCurrentSessionMock).toHaveBeenCalledWith({
+      id: "session-1", title: "Session 1", directory: "/trees/feature",
+    });
+    expect(ctx.editMessageReplyMarkup).toHaveBeenCalledOnce();
   });
+
+  it.each([null, { id: "project-1", worktree: "/repo", name: "Repo" }])(
+    "restores the previous project-only or empty selection on a failed open: %j",
+    async (project) => {
+      mocked.currentProject = project;
+      mocked.currentSession = null;
+      mocked.sessionGetMock.mockResolvedValue({ data: { ...createSession(0), projectID: "project-1" } });
+      mocked.attachToSessionMock.mockRejectedValueOnce(new Error("follow failed"));
+      const ctx = createCallbackContext("background-session:q:session-1", 456);
+
+      await handleBackgroundSessionOpen(ctx, createDeps());
+
+      expect(mocked.currentProject).toEqual(project);
+      expect(mocked.switchToProjectMock).toHaveBeenLastCalledWith(
+        ctx, project ?? undefined, "background_session_open_rollback", expect.any(Object),
+      );
+      expect(mocked.keyboardUpdateAgentMock).toHaveBeenLastCalledWith("build");
+      expect(ctx.editMessageReplyMarkup).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps background session button usable when another inline menu is active", async () => {
     mocked.sessionGetMock.mockResolvedValue({
@@ -1492,10 +1512,7 @@ describe("bot/commands/sessions", () => {
     const handled = await handleBackgroundSessionOpen(ctx, createDeps());
 
     expect(handled).toBe(true);
-    expect(mocked.sessionGetMock).toHaveBeenCalledWith({
-      sessionID: "session-1",
-      directory: "/repo",
-    });
+    expect(mocked.sessionGetMock).toHaveBeenCalledExactlyOnceWith({ sessionID: "session-1" });
     expect(mocked.setCurrentSessionMock).toHaveBeenCalledWith({
       id: "session-1",
       title: "Session 1",
@@ -1503,6 +1520,33 @@ describe("bot/commands/sessions", () => {
     });
     expect(ctx.editMessageReplyMarkup).toHaveBeenCalledOnce();
   });
+
+  it.each(["busy", "interaction"] as const)(
+    "keeps the current selection if a %s guard becomes active during the notice lookup",
+    async (guard) => {
+      const deps = createDeps();
+      mocked.sessionGetMock.mockImplementationOnce(async () => {
+        if (guard === "busy") {
+          deps.foregroundSessionState.markBusy("previous-session", "/repo");
+        } else {
+          startInteractionForTest(deps.interactionManager, {
+            kind: "rename", expectedInput: "text", metadata: {},
+          });
+        }
+        return { data: { ...createSession(0), directory: "/other", projectID: "project-b" } };
+      });
+      const ctx = createCallbackContext("background-session:q:session-1", 456);
+
+      await handleBackgroundSessionOpen(ctx, deps);
+
+      expect(mocked.switchToProjectMock).not.toHaveBeenCalled();
+      expect(mocked.setCurrentSessionMock).not.toHaveBeenCalled();
+      expect(ctx.editMessageReplyMarkup).not.toHaveBeenCalled();
+      expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({
+        text: t(guard === "busy" ? "bot.session_busy" : "interaction.blocked.finish_current"),
+      });
+    },
+  );
 
   it("keeps successful background selection when removing the button fails", async () => {
     mocked.sessionGetMock.mockResolvedValue({

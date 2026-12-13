@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpencodeClient } from "@opencode-ai/sdk/v2";
 import { isExpectedOpencodeUnavailableError } from "../../../src/utils/opencode-error.js";
+import {
+  __resetOpencodeServerTargetForTests,
+  switchOpencodeServer,
+} from "../../../src/opencode/server-target.js";
 
 const fake = vi.hoisted(() => ({
   makeOptions: null as unknown,
@@ -14,12 +18,15 @@ const fake = vi.hoisted(() => ({
       switchAgent: vi.fn(),
       switchModel: vi.fn(),
       prompt: vi.fn(),
+      compact: vi.fn(),
+      interrupt: vi.fn(),
       command: vi.fn(),
       wait: vi.fn(),
       active: vi.fn(),
       diff: vi.fn(),
       form: { reply: vi.fn(), cancel: vi.fn(), get: vi.fn() },
       inbox: { list: vi.fn(), cancel: vi.fn() },
+      message: { get: vi.fn() },
     },
     message: { list: vi.fn() },
     skill: { list: vi.fn() },
@@ -116,6 +123,40 @@ describe("opencode/v2/client", () => {
       baseUrl: "http://127.0.0.1:49374",
       headers: { Authorization: "Basic abc" },
     });
+  });
+
+  it("returns the V2 inbox identity and reads a real compaction result through that id", async () => {
+    const compact = (createClient() as unknown as V2ClientExtension).session.manualCompaction;
+    fake.client.session.compact.mockResolvedValue({ id: "msg_returned" });
+    await expect(compact.start("ses-1", "msg_requested")).resolves.toMatchObject({ data: "msg_returned" });
+    expect(fake.client.session.compact).toHaveBeenCalledWith(
+      { sessionID: "ses-1", id: "msg_requested", delivery: "queue" },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    fake.client.session.inbox.list.mockResolvedValue([{ id: "msg_returned", type: "compaction" }]);
+    await expect(compact.inspect("ses-1", "msg_returned")).resolves.toMatchObject({ data: "pending" });
+    expect(fake.client.session.message.get).not.toHaveBeenCalled();
+    fake.client.session.inbox.list.mockResolvedValue([]);
+    fake.client.session.message.get.mockResolvedValue({
+      type: "compaction", status: "failed", reason: "manual", error: { type: "aborted" },
+    });
+    await expect(compact.inspect("ses-1", "msg_returned")).resolves.toMatchObject({ data: "interrupted" });
+    expect(fake.client.session.message.get).toHaveBeenCalledWith(
+      { sessionID: "ses-1", messageID: "msg_returned" },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  it("does not treat an unreadable promoted V2 message as absent while the session is active", async () => {
+    const compact = (createClient() as unknown as V2ClientExtension).session.manualCompaction;
+    fake.client.session.inbox.list.mockResolvedValue([]);
+    fake.client.session.message.get.mockRejectedValue(
+      Object.assign(new Error("not found"), { name: "MessageNotFoundError" }),
+    );
+    fake.client.session.active.mockResolvedValueOnce({ "ses-1": {} }).mockResolvedValue({});
+
+    await expect(compact.inspect("ses-1", "msg_compaction")).resolves.toMatchObject({ data: "unverified" });
+    await expect(compact.inspect("ses-1", "msg_compaction")).resolves.toMatchObject({ data: "missing" });
   });
 
   it("hands its options to the SDK as is, so getters on them are read per request", () => {
@@ -231,9 +272,85 @@ describe("opencode/v2/client", () => {
 
     const result = await createClient().session.diff({ sessionID: "ses-1" });
 
+    expect(fake.client.session.diff).toHaveBeenCalledExactlyOnceWith({ sessionID: "ses-1" });
     expect(result.data).toEqual([
       { file: "src/a.ts", patch: "@@", additions: 2, deletions: 1, status: "modified" },
     ]);
+  });
+
+  it("reads the full dashboard range using only the first and latest delivered user messages", async () => {
+    const client = createClient() as unknown as V2ClientExtension;
+    const file = { file: "src/a.ts", patch: "@@", additions: 2, deletions: 1, status: "modified" };
+    fake.client.message.list
+      .mockResolvedValueOnce({ data: [{ id: "msg-first", type: "user" }] })
+      .mockResolvedValueOnce({ data: [{ id: "msg-steered", type: "user" }] });
+    fake.client.session.diff.mockResolvedValue([file]);
+
+    expect((await client.session.dashboardDiff("ses-1")).data).toEqual([file]);
+    expect(fake.client.message.list.mock.calls).toEqual([
+      [{ sessionID: "ses-1", type: "user", order: "asc", limit: 1 }],
+      [{ sessionID: "ses-1", type: "user", order: "desc", limit: 1 }],
+    ]);
+    expect(fake.client.session.diff).toHaveBeenCalledExactlyOnceWith({
+      sessionID: "ses-1", from: "msg-first", to: "msg-steered", context: 0,
+    });
+  });
+
+  it("returns an empty dashboard diff when the session has no user turns", async () => {
+    const client = createClient() as unknown as V2ClientExtension;
+    fake.client.message.list.mockResolvedValue({ data: [] });
+
+    expect((await client.session.dashboardDiff("ses-1")).data).toEqual([]);
+    expect(fake.client.session.diff).not.toHaveBeenCalled();
+  });
+
+  it("uses the same bound twice for one user turn and preserves an empty response", async () => {
+    const client = createClient() as unknown as V2ClientExtension;
+    fake.client.message.list.mockResolvedValue({ data: [{ id: "msg-only", type: "user" }] });
+    fake.client.session.diff.mockResolvedValue([]);
+
+    expect((await client.session.dashboardDiff("ses-1")).data).toEqual([]);
+    expect(fake.client.session.diff).toHaveBeenCalledExactlyOnceWith({
+      sessionID: "ses-1", from: "msg-only", to: "msg-only", context: 0,
+    });
+  });
+
+  it("distinguishes the cross-location rejection from other validation errors", async () => {
+    const client = createClient() as unknown as V2ClientExtension;
+    fake.client.message.list.mockResolvedValue({ data: [{ id: "msg-user", type: "user" }] });
+    const invalidRange = Object.assign(new Error("A different validation error"), {
+      name: "InvalidRequestError", field: "to",
+    });
+    fake.client.session.diff
+      .mockRejectedValueOnce(Object.assign(new Error("Turn range spans a location change"), {
+        name: "InvalidRequestError", field: "to",
+      }))
+      .mockRejectedValueOnce(invalidRange);
+
+    expect(await client.session.dashboardDiff("ses-1")).toEqual({ data: null, error: undefined });
+    expect((await client.session.dashboardDiff("ses-1")).error).toBe(invalidRange);
+  });
+
+  it("leaves a failed history lookup as an ordinary error", async () => {
+    const client = createClient() as unknown as V2ClientExtension;
+    const offline = new Error("offline");
+    fake.client.message.list.mockRejectedValue(offline);
+
+    expect((await client.session.dashboardDiff("ses-1")).error).toBe(offline);
+    expect(fake.client.session.diff).not.toHaveBeenCalled();
+  });
+
+  it("reads a durable location-change checkpoint without loading the transcript", async () => {
+    const client = createClient() as unknown as V2ClientExtension;
+    fake.client.message.list
+      .mockResolvedValueOnce({ data: [{ id: "msg-move", type: "location-switched" }] })
+      .mockResolvedValueOnce({ data: [] });
+
+    expect((await client.session.latestLocationChange("ses-1")).data).toBe("msg-move");
+    expect(fake.client.message.list).toHaveBeenCalledExactlyOnceWith({
+      sessionID: "ses-1", type: "location-switched", order: "desc", limit: 1,
+    });
+    expect((await client.session.latestLocationChange("ses-1")).data).toBeNull();
   });
 
   it("switches the session model before admitting a prompt with queue delivery", async () => {
@@ -700,60 +817,72 @@ describe("opencode/v2/client", () => {
     expect(projectEvents).toEqual(["server.connected", "session.status"]);
   });
 
-  it("shows the pickup of a prompt queued before the event stream reconnected", async () => {
-    const located = { location: { directory: "D:/repo" } };
-    fake.client.event.subscribe
-      .mockImplementationOnce(() =>
-        (async function* () {
-          yield { id: "evt-1", type: "server.connected", data: {} };
-          yield {
-            id: "evt-2",
-            type: "session.inbox.enqueued",
-            data: {
-              sessionID: "ses-1",
-              inboxID: "msg-user",
-              item: { type: "user", payload: { text: "hello" }, delivery: "steer" },
-            },
-            ...located,
-          };
-        })(),
-      )
-      .mockImplementationOnce(() =>
-        (async function* () {
-          yield { id: "evt-3", type: "server.connected", data: {} };
-          yield {
-            id: "evt-4",
-            type: "session.inbox.delivered",
-            data: { sessionID: "ses-1", inboxID: "msg-user" },
-            ...located,
-          };
-        })(),
-      );
-    const client = createClient() as unknown as {
-      global: {
-        event: () => Promise<{ stream: AsyncIterable<{ payload: { type: string } }> }>;
+  it.each(["same server", "replacement server"])(
+    "keeps a waiting prompt on reconnect only for the same server: %s",
+    async (target) => {
+      const located = { location: { directory: "D:/repo" } };
+      fake.client.event.subscribe
+        .mockImplementationOnce(() =>
+          (async function* () {
+            yield { id: "evt-1", type: "server.connected", data: {} };
+            yield {
+              id: "evt-2",
+              type: "session.inbox.enqueued",
+              data: {
+                sessionID: "ses-1",
+                inboxID: "msg-user",
+                item: { type: "user", payload: { text: "hello" }, delivery: "steer" },
+              },
+              ...located,
+            };
+          })(),
+        )
+        .mockImplementationOnce(() =>
+          (async function* () {
+            yield { id: "evt-3", type: "server.connected", data: {} };
+            yield {
+              id: "evt-4",
+              type: "session.inbox.delivered",
+              data: { sessionID: "ses-1", inboxID: "msg-user" },
+              ...located,
+            };
+          })(),
+        );
+      const client = createClient() as unknown as {
+        global: {
+          event: () => Promise<{ stream: AsyncIterable<{ payload: { type: string } }> }>;
+        };
       };
-    };
-    const read = async () => {
-      const events = [];
-      for await (const envelope of (await client.global.event()).stream) {
-        events.push(envelope.payload);
+      const read = async () => {
+        const events = [];
+        for await (const envelope of (await client.global.event()).stream) {
+          events.push(envelope.payload);
+        }
+        return events;
+      };
+
+      await read();
+      if (target === "replacement server") {
+        switchOpencodeServer({ url: "http://127.0.0.1:65432" });
+        try {
+          expect((await read()).map((item) => item.type)).toEqual(["server.connected"]);
+        } finally {
+          __resetOpencodeServerTargetForTests();
+        }
+        return;
       }
-      return events;
-    };
 
-    await read();
-    const afterReconnect = await read();
-
-    expect(afterReconnect.map((item) => item.type)).toEqual([
-      "server.connected",
-      "message.updated",
-      "message.part.updated",
-    ]);
-    expect(afterReconnect[1]).toMatchObject({
-      properties: { info: { id: "msg-user", role: "user" } },
-    });
-  });
+      const afterReconnect = await read();
+      expect(afterReconnect.map((item) => item.type)).toEqual([
+        "server.connected",
+        "message.updated",
+        "message.part.updated",
+      ]);
+      expect(afterReconnect[1]).toMatchObject({
+        properties: { info: { id: "msg-user", role: "user" } },
+      });
+    },
+  );
 
   describe("server restart mark", () => {
     type ConnectClient = {

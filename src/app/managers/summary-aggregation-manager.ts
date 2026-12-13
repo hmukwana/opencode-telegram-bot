@@ -28,6 +28,7 @@ export interface MessageCompletionInfo {
   modelID?: string | undefined;
   createdAt?: number | undefined;
   completedAt?: number | undefined;
+  failed?: true;
 }
 
 type MessageCompleteCallback = (
@@ -38,6 +39,11 @@ type MessageCompleteCallback = (
 ) => void;
 
 type MessagePartialCallback = (sessionId: string, messageId: string, messageText: string) => void;
+type AssistantReplyStateCallback = (
+  sessionId: string,
+  messageId: string,
+  state: "open" | "no_reply",
+) => void;
 
 export interface ThinkingSection {
   id: string;
@@ -141,6 +147,7 @@ export type SubagentStatus = "pending" | "running" | "completed" | "error" | "in
 
 export interface SubagentInfo {
   cardId: string;
+  taskCallId?: string | undefined;
   sessionId: string | null;
   parentSessionId: string;
   agent: string;
@@ -167,6 +174,7 @@ export interface SubagentInfo {
   launchDescription?: string | undefined;
   /** A nested subagent it launched in the background still runs: the card outlives its parent's turn. */
   waitsOnBackgroundLaunch?: boolean | undefined;
+  backgroundLaunch?: { startedAt: number; description?: string | undefined } | undefined;
   createdAt: number;
   finishedAt?: number | undefined;
   updatedAt: number;
@@ -238,7 +246,7 @@ type SessionDiffCallback = (sessionId: string, diffs: FileChange[]) => void;
 
 type FileChangeCallback = (sessionId: string, change: FileChange) => void;
 
-type ClearedCallback = () => void;
+type ClearedCallback = (previousSessionId: string | null) => void;
 
 interface PreparedToolFile extends ToolFileEntry {
   fileChange: FileChange | null;
@@ -416,6 +424,9 @@ export class SummaryAggregator {
   private messages: Map<string, { role: string }> = new Map();
   private messageCount = 0;
   private onCompleteCallback: MessageCompleteCallback | null = null;
+  private onAssistantReplyStateCallback: AssistantReplyStateCallback | null = null;
+  private onReplyCompletedCallback: MessageCompleteCallback | null = null;
+  private onFollowedRunTerminatedCallback: ((sessionId: string) => void) | null = null;
   private onAssistantStepCallback: AssistantStepCallback | null = null;
   private onSessionBoundaryCallback: SessionBoundaryCallback | null = null;
   private onFooterSuppressedCallback: FooterSuppressedCallback | null = null;
@@ -458,6 +469,7 @@ export class SummaryAggregator {
   private thinkingFiredForMessages: Set<string> = new Set();
   private thinkingFinishedForMessages: Set<string> = new Set();
   private deliveredExternalUserMessageIds: Set<string> = new Set();
+  private discardedReplyTextIds = new Set<string>();
   private knownTextPartIds: Map<string, Set<string>> = new Map();
   // Parts OpenCode injected itself, tracked by id because `message.part.delta` events may
   // carry only the id and would otherwise stream their content past the synthetic filter.
@@ -478,8 +490,10 @@ export class SummaryAggregator {
   private pendingChildSessionIdsByParent: Map<string, string[]> = new Map();
   private fallbackSubagentCardIdsByParent: Map<string, string[]> = new Map();
   // Root task calls still open, each with the card it was matched to once that is known.
-  private openTaskCalls: Map<string, { parentSessionId: string; cardId: string | null }> =
-    new Map();
+  private openTaskCalls = new Map<
+    string,
+    { parentSessionId: string; cardId: string | null; childSessionId?: string }
+  >();
   private finishedSubagentSessionIds: Set<string> = new Set();
   // Ended sessions still tracked because a nested session hangs off them.
   private endedTrackedSessionIds: Set<string> = new Set();
@@ -498,6 +512,29 @@ export class SummaryAggregator {
 
   setOnComplete(callback: MessageCompleteCallback): void {
     this.onCompleteCallback = callback;
+  }
+
+  setOnAssistantReplyState(callback: AssistantReplyStateCallback): void {
+    this.onAssistantReplyStateCallback = callback;
+  }
+
+  /** Observes the completion before outbound presentation can be deferred or cleared. */
+  setOnReplyCompleted(callback: MessageCompleteCallback): void {
+    this.onReplyCompletedCallback = callback;
+  }
+
+  setOnFollowedRunTerminated(callback: (sessionId: string) => void): void {
+    this.onFollowedRunTerminatedCallback = callback;
+  }
+
+  /** Discard selected incomplete replies before any late text or completion can revive them. */
+  discardPendingReplyText(sessionId: string, discard: (messageId: string) => boolean): void {
+    if (sessionId !== this.currentSessionId) return;
+    for (const messageId of this.textMessageStates.keys()) {
+      if (!discard(messageId)) continue;
+      this.discardedReplyTextIds.add(messageId);
+      this.textMessageStates.delete(messageId);
+    }
   }
 
   setOnAssistantStep(callback: AssistantStepCallback): void {
@@ -836,20 +873,11 @@ export class SummaryAggregator {
       return;
     }
 
-    // Log all question-related events for debugging
-    if (event.type.startsWith("question.")) {
-      logger.info(
-        `[Aggregator] Question event: ${event.type}`,
-        JSON.stringify(event.properties, null, 2),
-      );
+    if (eventType.startsWith("question.") && this.isFollowedEvent(event)) {
+      logger.info(`[Aggregator] Question event: ${event.type}`, event.properties);
     }
-
-    // Log all session-related events for debugging
-    if (event.type.startsWith("session.")) {
-      logger.debug(
-        `[Aggregator] Session event: ${event.type}`,
-        JSON.stringify(event.properties, null, 2),
-      );
+    if (eventType.startsWith("session.") && this.isFollowedEvent(event)) {
+      logger.debug(`[Aggregator] Session event: ${event.type}`, event.properties);
     }
 
     switch (event.type) {
@@ -916,6 +944,7 @@ export class SummaryAggregator {
   }
 
   clear(): void {
+    const previousSessionId = this.currentSessionId;
     this.stopTypingIndicator();
     this.currentSessionId = null;
     this.textMessageStates.clear();
@@ -928,6 +957,7 @@ export class SummaryAggregator {
     this.thinkingFiredForMessages.clear();
     this.thinkingFinishedForMessages.clear();
     this.deliveredExternalUserMessageIds.clear();
+    this.discardedReplyTextIds.clear();
     this.trackedSessionParents.clear();
     this.subagentStates.clear();
     this.subagentOrder = [];
@@ -950,7 +980,7 @@ export class SummaryAggregator {
     if (this.onClearedCallback) {
       try {
         this.scheduleOutbound(() => {
-          this.onClearedCallback?.();
+          this.onClearedCallback?.(previousSessionId);
         }, false);
       } catch (err) {
         logger.error("[Aggregator] Error in clear callback:", err);
@@ -960,6 +990,19 @@ export class SummaryAggregator {
 
   private isTrackedChildSession(sessionId: string): boolean {
     return this.trackedSessionParents.has(sessionId) && sessionId !== this.currentSessionId;
+  }
+
+  private isFollowedEvent(event: Event): boolean {
+    const { sessionID, info } = event.properties as {
+      sessionID?: string;
+      info?: { id?: string; parentID?: string };
+    };
+    const sessionId = sessionID ?? info?.id;
+    const parentId = info?.parentID;
+    return (
+      Boolean(sessionId && this.trackedSessionParents.has(sessionId)) ||
+      Boolean(parentId && this.trackedSessionParents.has(parentId))
+    );
   }
 
   /** A subagent launched by another subagent: followed for its prompts, never given a card. */
@@ -1104,14 +1147,23 @@ export class SummaryAggregator {
     return [...state.launches.values()].some((launch) => launch.background);
   }
 
-  private getNewestLaunch(state: SubagentState): SubagentLaunch | undefined {
+  private getNewestLaunch(state: SubagentState, backgroundOnly = false): SubagentLaunch | undefined {
     let newest: SubagentLaunch | undefined;
     for (const launch of state.launches.values()) {
-      if (launch.shown && (newest === undefined || launch.startedAt >= newest.startedAt)) {
+      if (
+        launch.shown &&
+        (!backgroundOnly || launch.background) &&
+        (newest === undefined || launch.startedAt >= newest.startedAt)
+      ) {
         newest = launch;
       }
     }
     return newest;
+  }
+
+  private getBackgroundLaunch(state: SubagentState): SubagentInfo["backgroundLaunch"] {
+    const launch = this.getNewestLaunch(state, true);
+    return launch && { startedAt: launch.startedAt, description: launch.description };
   }
 
   /**
@@ -1253,6 +1305,7 @@ export class SummaryAggregator {
       .filter((state): state is SubagentState => Boolean(state))
       .map((state) => ({
         cardId: state.cardId,
+        taskCallId: state.taskCallId,
         sessionId: state.sessionId,
         parentSessionId: state.parentSessionId,
         agent: state.agent,
@@ -1275,6 +1328,7 @@ export class SummaryAggregator {
         launchStartedAt: this.getNewestLaunch(state)?.startedAt,
         launchDescription: this.getNewestLaunch(state)?.description,
         waitsOnBackgroundLaunch: this.hasBackgroundLaunch(state),
+        backgroundLaunch: this.getBackgroundLaunch(state),
         createdAt: state.createdAt,
         finishedAt: state.finishedAt,
         updatedAt: state.updatedAt,
@@ -1283,6 +1337,7 @@ export class SummaryAggregator {
     const snapshot = JSON.stringify(
       subagents.map((subagent) => ({
         cardId: subagent.cardId,
+        taskCallId: subagent.taskCallId,
         sessionId: subagent.sessionId,
         parentSessionId: subagent.parentSessionId,
         agent: subagent.agent,
@@ -1305,6 +1360,7 @@ export class SummaryAggregator {
         launchStartedAt: subagent.launchStartedAt,
         launchDescription: subagent.launchDescription,
         waitsOnBackgroundLaunch: subagent.waitsOnBackgroundLaunch,
+        backgroundLaunch: subagent.backgroundLaunch,
         finishedAt: subagent.finishedAt,
       })),
     );
@@ -1452,13 +1508,15 @@ export class SummaryAggregator {
       return null;
     }
 
-    if (call.cardId) {
-      return this.subagentStates.get(call.cardId) ?? null;
+    if (childSessionId) call.childSessionId = childSessionId;
+    const linked = call.cardId ? this.subagentStates.get(call.cardId) : undefined;
+    if (linked && (!call.childSessionId || linked.sessionId === call.childSessionId)) {
+      return linked;
     }
 
     let cardId: string | undefined;
-    if (childSessionId) {
-      cardId = this.subagentCardIdBySessionId.get(childSessionId);
+    if (call.childSessionId) {
+      cardId = this.subagentCardIdBySessionId.get(call.childSessionId);
     } else {
       const openCalls = [...this.openTaskCalls.values()];
       const linkedCardIds = new Set(openCalls.map((openCall) => openCall.cardId));
@@ -1483,8 +1541,11 @@ export class SummaryAggregator {
       return null;
     }
 
+    if (linked?.taskCallId === callId) linked.taskCallId = undefined;
     call.cardId = cardId;
-    return this.subagentStates.get(cardId) ?? null;
+    const card = this.subagentStates.get(cardId);
+    if (card) card.taskCallId = callId;
+    return card ?? null;
   }
 
   private updateSubagentFromTaskTool(
@@ -1651,6 +1712,16 @@ export class SummaryAggregator {
     }
 
     const subagent = this.getOrCreateSubagentForSession(info.id);
+    // A foreground task may not name its child until it returns. Reuse the
+    // unambiguous pairing while the child is still running its own launches.
+    const calls = [...this.openTaskCalls].filter(([, call]) => call.parentSessionId === info.parentID);
+    const named = calls.find(([, call]) => call.childSessionId === info.id);
+    if (named) {
+      this.findSubagentForTaskCall(named[0], info.id);
+    } else {
+      const waiting = calls.filter(([, call]) => !call.cardId && !call.childSessionId);
+      if (waiting.length === 1) this.findSubagentForTaskCall(waiting[0]![0], undefined);
+    }
     this.enrichSubagentFromSessionTitle(subagent, info.title);
     this.emitSubagentState();
   }
@@ -1943,12 +2014,19 @@ export class SummaryAggregator {
     this.messages.set(messageID, { role: info.role });
 
     if (info.role === "user") {
+      this.onAssistantReplyStateCallback?.(info.sessionID, messageID, "no_reply");
       this.emitExternalUserInputIfReady(info.sessionID, messageID);
       return;
     }
 
     if (info.role === "assistant") {
-      if (!this.textMessageStates.has(messageID)) {
+      const discarded = this.discardedReplyTextIds.has(messageID);
+      const time = info.time;
+      const isCompleted = Boolean(time?.completed);
+      if (!discarded && !isCompleted) {
+        this.onAssistantReplyStateCallback?.(info.sessionID, messageID, "open");
+      }
+      if (!discarded && !this.textMessageStates.has(messageID)) {
         this.textMessageStates.set(messageID, {
           orderedPartIds: [],
           partTexts: new Map(),
@@ -1958,13 +2036,10 @@ export class SummaryAggregator {
         this.startTypingIndicator();
       }
 
-      const textState = this.getOrCreateTextMessageState(messageID);
+      const textState = this.textMessageStates.get(messageID);
+      const messageText = discarded ? "" : this.getCombinedMessageText(messageID, isCompleted);
 
-      const time = info.time;
-      const isCompleted = Boolean(time?.completed);
-      const messageText = this.getCombinedMessageText(messageID, isCompleted);
-
-      if (!isCompleted && textState.optimisticUpdateCount === 1) {
+      if (!isCompleted && textState?.optimisticUpdateCount === 1) {
         this.emitPartialText(info.sessionID, messageID, messageText);
       }
 
@@ -2006,15 +2081,15 @@ export class SummaryAggregator {
         const finalText = messageText;
 
         logger.debug(
-          `[Aggregator] Message part completed: messageId=${messageID}, textLength=${finalText.length}, totalParts=${textState.orderedPartIds.length}, session=${this.currentSessionId}`,
+          `[Aggregator] Message part completed: messageId=${messageID}, textLength=${finalText.length}, totalParts=${textState?.orderedPartIds.length ?? 0}, session=${this.currentSessionId}`,
         );
 
         // This is the only trace left once the placeholder is filtered out, so
         // an upstream regression stays visible in the logs.
-        const droppedParts = textState.orderedPartIds.filter((partID) =>
+        const droppedParts = textState?.orderedPartIds.filter((partID) =>
           isUpstreamEmptyResponseText(textState.partTexts.get(partID) || "", true),
         );
-        if (droppedParts.length > 0) {
+        if (droppedParts?.length) {
           logger.warn(
             `[Aggregator] Dropped upstream empty-response placeholder: messageId=${messageID}, parts=${droppedParts.length}, session=${this.currentSessionId}`,
           );
@@ -2029,20 +2104,25 @@ export class SummaryAggregator {
           );
         }
 
-        if (this.onCompleteCallback && finalText.length > 0) {
-          const sessionId = this.currentSessionId;
-          this.scheduleOutbound(() => {
-            if (!sessionId) {
-              return;
-            }
-            this.onCompleteCallback?.(sessionId, messageID, finalText, {
-              agent: info.agent,
-              providerID: info.providerID,
-              modelID: info.modelID,
-              createdAt: time?.created,
-              completedAt: time?.completed,
-            });
-          }, false);
+        if (finalText.length === 0) {
+          this.onAssistantReplyStateCallback?.(info.sessionID, messageID, "no_reply");
+        } else {
+          const sessionId = info.sessionID;
+          const completion: MessageCompletionInfo = {
+            agent: info.agent,
+            providerID: info.providerID,
+            modelID: info.modelID,
+            createdAt: time?.created,
+            completedAt: time?.completed,
+            ...(info.error ? { failed: true } : {}),
+          };
+          this.onReplyCompletedCallback?.(sessionId, messageID, finalText, completion);
+          if (this.onCompleteCallback) {
+            this.scheduleOutbound(
+              () => this.onCompleteCallback?.(sessionId, messageID, finalText, completion),
+              false,
+            );
+          }
         }
 
           this.cleanupCompletedMessage(messageID);
@@ -2110,6 +2190,8 @@ export class SummaryAggregator {
 
     const messageID = part.messageID;
     const messageInfo = this.messages.get(messageID);
+
+    if (part.type === "text" && this.discardedReplyTextIds.has(messageID)) return;
 
     // OpenCode injects synthetic text parts of its own: expanded file attachments,
     // MCP resource dumps, plan-mode hints. They are context for the model, never content
@@ -2203,6 +2285,8 @@ export class SummaryAggregator {
 
         if (state.optimisticUpdateCount >= 2) {
           this.emitPartialText(part.sessionID, messageID, fullText);
+        } else if (fullText.trim()) {
+          this.onAssistantReplyStateCallback?.(part.sessionID, messageID, "open");
         }
       }
     } else if (part.type === "tool") {
@@ -2373,6 +2457,8 @@ export class SummaryAggregator {
     if (partType && partType !== "text") {
       return;
     }
+
+    if (this.discardedReplyTextIds.has(messageID)) return;
 
     if (partType === "text") {
       this.registerKnownTextPart(messageID, partID);
@@ -2652,9 +2738,14 @@ export class SummaryAggregator {
       return;
     }
 
+    if (!this.messages.has(messageId)) {
+      this.onAssistantReplyStateCallback?.(sessionId, messageId, "open");
+    }
+
     const callback = this.onPartialCallback;
     this.scheduleOutbound(
       () => {
+        if (this.discardedReplyTextIds.has(messageId)) return;
         try {
           callback(sessionId, messageId, messageText);
         } catch (err) {
@@ -2945,6 +3036,7 @@ export class SummaryAggregator {
     logger.info(`[Aggregator] Session became idle: ${sessionID}`);
     // Before the idle callback is scheduled, so a step of the next turn cannot join this run.
     this.onSessionBoundaryCallback?.(sessionID);
+    this.onFollowedRunTerminatedCallback?.(sessionID);
     this.emitSessionRunEnded(sessionID);
     this.liveTurnStartedAt = null;
     this.turnEndCount++;
@@ -3006,6 +3098,9 @@ export class SummaryAggregator {
     },
   ): void {
     const { sessionID, error } = event.properties;
+    if (!sessionID) return;
+    const isTrackedChild = this.isTrackedChildSession(sessionID);
+    if (sessionID !== this.currentSessionId && !isTrackedChild) return;
 
     const message = extractErrorMessage(error) ?? "Unknown session error";
     if (error !== undefined && !isRecord(error)) {
@@ -3014,7 +3109,7 @@ export class SummaryAggregator {
 
     const interrupted = isAbortError(error);
 
-    if (sessionID && this.isTrackedChildSession(sessionID)) {
+    if (isTrackedChild) {
       logger.warn(`[Aggregator] Subagent session error: ${sessionID}: ${message}`);
       if (this.isNestedSubagentSession(sessionID)) {
         this.endNestedSubagentSession(sessionID);
@@ -3027,11 +3122,8 @@ export class SummaryAggregator {
       return;
     }
 
-    if (!sessionID || sessionID !== this.currentSessionId) {
-      return;
-    }
-
     logger.warn(`[Aggregator] Session error: ${sessionID}: ${message}`);
+    this.onFollowedRunTerminatedCallback?.(sessionID);
     this.emitSessionRunEnded(sessionID);
     this.liveTurnStartedAt = null;
     this.turnEndCount++;

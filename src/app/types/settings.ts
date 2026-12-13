@@ -3,7 +3,9 @@ import type { ProjectInfo } from "./project.js";
 import type { SessionDirectoryCacheInfo, SessionInfo } from "./session.js";
 import type { ScheduledTask } from "./scheduled-task.js";
 
-export type ResponseStreamingMode = "edit" | "draft";
+export type ResponseStreamingMode = "edit" | "draft" | "off";
+
+export type OutputMode = "full" | "compact" | "minimal";
 
 export type PromptQueueMode = "off" | "queue" | "steer";
 
@@ -40,13 +42,12 @@ export interface Settings {
   currentSession?: SessionInfo | undefined;
   currentAgent?: string | undefined;
   currentModel?: ModelInfo | undefined;
-  pinnedMessageId?: number | undefined;
   ttsMode?: "off" | "all" | "auto" | undefined;
+  outputMode?: OutputMode | undefined;
   compactOutputMode?: boolean | undefined;
   deleteCompactProgressOnFinish?: boolean | undefined;
   showThinkingContent?: boolean | undefined;
   showAssistantRunFooter?: boolean | undefined;
-  pinnedDashboardEnabled?: boolean | undefined;
   showBackgroundSessionNotifications?: boolean | undefined;
   responseStreamingMode?: ResponseStreamingMode | undefined;
   sendDiffFileAttachments?: boolean | undefined;

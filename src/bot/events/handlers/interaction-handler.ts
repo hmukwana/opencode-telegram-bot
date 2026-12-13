@@ -1,4 +1,5 @@
 import { getDeleteCompactProgressOnFinish } from "../../../app/stores/settings-store.js";
+import type { AppContainer } from "../../../app/bootstrap/app-container.js";
 import { logger } from "../../../utils/logger.js";
 import type { PermissionRequest } from "../../../app/types/permission.js";
 import type { Question } from "../../../app/types/question.js";
@@ -23,7 +24,7 @@ type InteractionDeps = EventHandlerDeps<
   | "permissionManager"
   | "questionManager"
   | "summaryAggregator"
->;
+> & Partial<Pick<AppContainer, "manualCompaction">>;
 
 /** The session the chat follows for a request: a subagent's requests belong to its root. */
 function getFollowedSessionId(deps: InteractionDeps, sessionId: string): string {
@@ -108,7 +109,8 @@ async function showOrQueueQuestion(
   const replacing = questionManager.isActive() && questionManager.getSessionId() === sessionId;
   const previousMessageIds = replacing ? questionManager.getMessageIds() : [];
   const previousRequestID = replacing ? questionManager.getRequestID() : null;
-  if (!questionManager.startQuestions(questions, requestID, sessionId)) {
+  if (deps.manualCompaction?.isActive(followedSessionId) ||
+      !questionManager.startQuestions(questions, requestID, sessionId)) {
     // A released poll that has to wait again keeps its turn at the head of the queue.
     interactionManager.waitQuestion(questions, requestID, sessionId, {
       atHead: generation !== null,
@@ -137,7 +139,10 @@ async function showOrQueueQuestion(
     `[Bot] Received ${questions.length} questions from agent, requestID=${requestID}, subagent=${followedSessionId !== sessionId}`,
   );
   try {
-    await showCurrentQuestion(destination.api, destination.chatId, deps);
+    await showCurrentQuestion(destination.api, destination.chatId, {
+      ...deps,
+      onAgentPromptShown: () => runtime.minimalProgress.promptShown(followedSessionId),
+    });
   } catch {
     runtime.compactProgressStreamer.releaseHold(followedSessionId);
     return;
@@ -191,7 +196,10 @@ async function presentPermission(
     return;
   }
 
-  if (interactionManager.getSnapshot()?.kind === "question") {
+  if (!policy.isForegroundSession(followedSessionId)) return;
+
+  if (deps.manualCompaction?.isActive(followedSessionId) ||
+      interactionManager.getSnapshot()?.kind === "question") {
     interactionManager.waitPermission(request, { atHead: released });
     return;
   }
@@ -206,7 +214,13 @@ async function presentPermission(
   );
   const messageIdsBefore = new Set(permissionManager.getMessageIds());
   try {
-    await showPermissionRequest(destination.api, destination.chatId, request, deps, generation);
+    await showPermissionRequest(
+      destination.api,
+      destination.chatId,
+      request,
+      { ...deps, onAgentPromptShown: () => runtime.minimalProgress.promptShown(followedSessionId) },
+      generation,
+    );
   } catch {
     runtime.compactProgressStreamer.releaseHold(followedSessionId);
     return;

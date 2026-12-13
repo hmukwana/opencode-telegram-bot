@@ -23,7 +23,6 @@ import {
   SETTINGS_COMPACT_OUTPUT_CALLBACK,
   SETTINGS_DELETE_PROGRESS_ON_FINISH_CALLBACK,
   SETTINGS_DIFF_FILES_CALLBACK,
-  SETTINGS_PIN_SESSION_DASHBOARD_CALLBACK,
   SETTINGS_PROMPT_QUEUE_CALLBACK,
   SETTINGS_RESPONSE_STREAMING_CALLBACK,
   SETTINGS_THINKING_CONTENT_CALLBACK,
@@ -33,8 +32,8 @@ import { createTestAppContainer } from "../../helpers/app-container.js";
 import type { AppContainer } from "../../../src/app/bootstrap/app-container.js";
 
 const mocked = vi.hoisted(() => ({
-  getCompactOutputModeMock: vi.fn(),
-  setCompactOutputModeMock: vi.fn(),
+  getOutputModeMock: vi.fn(),
+  setOutputModeMock: vi.fn(),
   getDeleteCompactProgressOnFinishMock: vi.fn(),
   setDeleteCompactProgressOnFinishMock: vi.fn(),
   getResponseStreamingModeMock: vi.fn(),
@@ -45,12 +44,8 @@ const mocked = vi.hoisted(() => ({
   setShowThinkingContentMock: vi.fn(),
   getShowAssistantRunFooterMock: vi.fn(),
   setShowAssistantRunFooterMock: vi.fn(),
-  getPinnedDashboardEnabledMock: vi.fn(),
-  setPinnedDashboardEnabledMock: vi.fn(),
   getShowBackgroundSessionNotificationsMock: vi.fn(),
   setShowBackgroundSessionNotificationsMock: vi.fn(),
-  applyPinnedDashboardEnabledMock: vi.fn(),
-  refreshSessionValuesMock: vi.fn(),
   getTtsModeMock: vi.fn(),
   setTtsModeMock: vi.fn(),
   getPromptQueueModeMock: vi.fn(),
@@ -70,8 +65,8 @@ vi.mock("../../../src/opencode/client.js", async (importOriginal) => {
 });
 
 vi.mock("../../../src/app/stores/settings-store.js", () => ({
-  getCompactOutputMode: mocked.getCompactOutputModeMock,
-  setCompactOutputMode: mocked.setCompactOutputModeMock,
+  getOutputMode: mocked.getOutputModeMock,
+  setOutputMode: mocked.setOutputModeMock,
   getDeleteCompactProgressOnFinish: mocked.getDeleteCompactProgressOnFinishMock,
   setDeleteCompactProgressOnFinish: mocked.setDeleteCompactProgressOnFinishMock,
   getResponseStreamingMode: mocked.getResponseStreamingModeMock,
@@ -82,8 +77,6 @@ vi.mock("../../../src/app/stores/settings-store.js", () => ({
   setShowThinkingContent: mocked.setShowThinkingContentMock,
   getShowAssistantRunFooter: mocked.getShowAssistantRunFooterMock,
   setShowAssistantRunFooter: mocked.setShowAssistantRunFooterMock,
-  getPinnedDashboardEnabled: mocked.getPinnedDashboardEnabledMock,
-  setPinnedDashboardEnabled: mocked.setPinnedDashboardEnabledMock,
   getShowBackgroundSessionNotifications: mocked.getShowBackgroundSessionNotificationsMock,
   setShowBackgroundSessionNotifications: mocked.setShowBackgroundSessionNotificationsMock,
   getTtsMode: mocked.getTtsModeMock,
@@ -97,14 +90,7 @@ vi.mock("../../../src/app/services/tts-service.js", () => ({
 }));
 
 function createDeps() {
-  return {
-    ...container,
-    pinnedMessageManager: {
-      initialize: vi.fn(),
-      applyPinnedDashboardEnabled: mocked.applyPinnedDashboardEnabledMock,
-      refreshSessionValues: mocked.refreshSessionValuesMock,
-    } as never,
-  };
+  return container;
 }
 
 let container: AppContainer;
@@ -115,8 +101,8 @@ beforeEach(() => {
 
 describe("bot/commands/settings-command", () => {
   beforeEach(() => {
-    mocked.getCompactOutputModeMock.mockReset();
-    mocked.setCompactOutputModeMock.mockReset();
+    mocked.getOutputModeMock.mockReset().mockReturnValue("full");
+    mocked.setOutputModeMock.mockReset();
     mocked.getDeleteCompactProgressOnFinishMock.mockReset();
     mocked.setDeleteCompactProgressOnFinishMock.mockReset();
     mocked.getResponseStreamingModeMock.mockReset();
@@ -127,11 +113,8 @@ describe("bot/commands/settings-command", () => {
     mocked.setShowThinkingContentMock.mockReset();
     mocked.getShowAssistantRunFooterMock.mockReset();
     mocked.setShowAssistantRunFooterMock.mockReset();
-    mocked.getPinnedDashboardEnabledMock.mockReset();
-    mocked.setPinnedDashboardEnabledMock.mockReset();
     mocked.getShowBackgroundSessionNotificationsMock.mockReset();
     mocked.setShowBackgroundSessionNotificationsMock.mockReset();
-    mocked.applyPinnedDashboardEnabledMock.mockReset();
     mocked.getTtsModeMock.mockReset();
     mocked.setTtsModeMock.mockReset();
     mocked.getPromptQueueModeMock.mockReset();
@@ -140,15 +123,13 @@ describe("bot/commands/settings-command", () => {
     mocked.getResponseStreamingModeMock.mockReturnValue("edit");
     mocked.getSendDiffFileAttachmentsMock.mockReturnValue(true);
     mocked.getShowAssistantRunFooterMock.mockReturnValue(true);
-    mocked.getPinnedDashboardEnabledMock.mockReturnValue(true);
     mocked.getShowBackgroundSessionNotificationsMock.mockReturnValue(true);
-    mocked.applyPinnedDashboardEnabledMock.mockResolvedValue(undefined);
     mocked.getPromptQueueModeMock.mockReturnValue("off");
     container.interactionManager.clear("settings_test_reset");
   });
 
   it("shows settings menu with current compact output and TTS modes", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(true);
+    mocked.getOutputModeMock.mockReturnValue("compact");
     mocked.getDeleteCompactProgressOnFinishMock.mockReturnValue(true);
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getTtsModeMock.mockReturnValue("auto");
@@ -166,7 +147,7 @@ describe("bot/commands/settings-command", () => {
     const [text, opts] = call;
     expect(text).toBe(t("settings.menu.title"));
     expect(opts.reply_markup.inline_keyboard[0][0].text).toBe(
-      `${t("settings.compact_output.label")}: ${t("settings.value.on")}`,
+      `${t("settings.output_mode")}: ${t("settings.output_mode.compact")}`,
     );
     expect(opts.reply_markup.inline_keyboard[1][0].text).toBe(
       `${t("settings.delete_progress_on_finish.label")}: ${t("settings.value.on")}`,
@@ -178,22 +159,20 @@ describe("bot/commands/settings-command", () => {
       `${t("settings.assistant_footer.label")}: ${t("settings.value.on")}`,
     );
     expect(opts.reply_markup.inline_keyboard[4][0].text).toBe(
-      `${t("settings.pin_session_dashboard.label")}: ${t("settings.value.on")}`,
-    );
-    expect(opts.reply_markup.inline_keyboard[5][0].text).toBe(
       `${t("settings.background_notifications.label")}: ${t("settings.value.on")}`,
     );
-    expect(opts.reply_markup.inline_keyboard[6][0].text).toBe(
+    expect(opts.reply_markup.inline_keyboard[5][0].text).toBe(
       `${t("settings.tts.label")}: ${t("status.tts.auto")}`,
     );
-    expect(opts.reply_markup.inline_keyboard[7][0].text).toBe(
+    expect(opts.reply_markup.inline_keyboard[6][0].text).toBe(
       `${t("settings.prompt_queue.label")}: ${t("settings.value.off")}`,
     );
-    expect(opts.reply_markup.inline_keyboard[8][0].text).toBe(t("inline.button.close"));
+    expect(opts.reply_markup.inline_keyboard[7][0].text).toBe(t("inline.button.close"));
+    expect(JSON.stringify(opts.reply_markup)).not.toContain("pin_session_dashboard");
   });
 
   it("shows thinking content setting when compact output is disabled", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+    mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getDeleteCompactProgressOnFinishMock.mockReturnValue(false);
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getTtsModeMock.mockReturnValue("off");
@@ -221,21 +200,18 @@ describe("bot/commands/settings-command", () => {
       `${t("settings.assistant_footer.label")}: ${t("settings.value.on")}`,
     );
     expect(opts.reply_markup.inline_keyboard[5][0].text).toBe(
-      `${t("settings.pin_session_dashboard.label")}: ${t("settings.value.on")}`,
-    );
-    expect(opts.reply_markup.inline_keyboard[6][0].text).toBe(
       `${t("settings.background_notifications.label")}: ${t("settings.value.on")}`,
     );
-    expect(opts.reply_markup.inline_keyboard[7][0].text).toBe(
+    expect(opts.reply_markup.inline_keyboard[6][0].text).toBe(
       `${t("settings.tts.label")}: ${t("status.tts.off")}`,
     );
-    expect(opts.reply_markup.inline_keyboard[8][0].text).toBe(
+    expect(opts.reply_markup.inline_keyboard[7][0].text).toBe(
       `${t("settings.prompt_queue.label")}: ${t("settings.value.off")}`,
     );
   });
 
   it("marks draft response streaming mode as experimental", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+    mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getDeleteCompactProgressOnFinishMock.mockReturnValue(false);
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getResponseStreamingModeMock.mockReturnValue("draft");
@@ -259,8 +235,8 @@ describe("bot/commands/settings-command", () => {
 
 describe("bot/callbacks/settings-callback-handler", () => {
   beforeEach(() => {
-    mocked.getCompactOutputModeMock.mockReset();
-    mocked.setCompactOutputModeMock.mockReset();
+    mocked.getOutputModeMock.mockReset().mockReturnValue("full");
+    mocked.setOutputModeMock.mockReset();
     mocked.getDeleteCompactProgressOnFinishMock.mockReset();
     mocked.setDeleteCompactProgressOnFinishMock.mockReset();
     mocked.getResponseStreamingModeMock.mockReset();
@@ -271,11 +247,8 @@ describe("bot/callbacks/settings-callback-handler", () => {
     mocked.setShowThinkingContentMock.mockReset();
     mocked.getShowAssistantRunFooterMock.mockReset();
     mocked.setShowAssistantRunFooterMock.mockReset();
-    mocked.getPinnedDashboardEnabledMock.mockReset();
-    mocked.setPinnedDashboardEnabledMock.mockReset();
     mocked.getShowBackgroundSessionNotificationsMock.mockReset();
     mocked.setShowBackgroundSessionNotificationsMock.mockReset();
-    mocked.applyPinnedDashboardEnabledMock.mockReset();
     mocked.getTtsModeMock.mockReset();
     mocked.setTtsModeMock.mockReset();
     mocked.getPromptQueueModeMock.mockReset();
@@ -284,9 +257,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
     mocked.getResponseStreamingModeMock.mockReturnValue("edit");
     mocked.getSendDiffFileAttachmentsMock.mockReturnValue(true);
     mocked.getShowAssistantRunFooterMock.mockReturnValue(true);
-    mocked.getPinnedDashboardEnabledMock.mockReturnValue(true);
     mocked.getShowBackgroundSessionNotificationsMock.mockReturnValue(true);
-    mocked.applyPinnedDashboardEnabledMock.mockResolvedValue(undefined);
     mocked.getPromptQueueModeMock.mockReturnValue("off");
     container.interactionManager.clear("settings_test_reset");
   });
@@ -310,8 +281,8 @@ describe("bot/callbacks/settings-callback-handler", () => {
     } as unknown as Context;
   }
 
-  it("toggles compact output mode and returns to settings menu", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValueOnce(false).mockReturnValueOnce(true);
+  it("cycles full to compact and redraws the same menu", async () => {
+    mocked.getOutputModeMock.mockReturnValueOnce("full").mockReturnValueOnce("compact");
     mocked.getDeleteCompactProgressOnFinishMock.mockReturnValue(false);
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getTtsModeMock.mockReturnValue("off");
@@ -321,13 +292,13 @@ describe("bot/callbacks/settings-callback-handler", () => {
     const result = await handleSettingsCallback(ctx, createDeps());
 
     expect(result).toBe(true);
-    expect(mocked.setCompactOutputModeMock).toHaveBeenCalledWith(true);
+    expect(mocked.setOutputModeMock).toHaveBeenCalledWith("compact");
     expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: t("settings.saved") });
     const call = defined(vi.mocked(ctx.editMessageText).mock.calls[0]);
     const [text, opts] = call;
     expect(text).toBe(t("settings.menu.title"));
     expect(defined(opts?.reply_markup?.inline_keyboard[0]?.[0]).text).toBe(
-      `${t("settings.compact_output.label")}: ${t("settings.value.on")}`,
+      `${t("settings.output_mode")}: ${t("settings.output_mode.compact")}`,
     );
     expect(defined(opts?.reply_markup?.inline_keyboard[1]?.[0]).text).toBe(
       `${t("settings.delete_progress_on_finish.label")}: ${t("settings.value.off")}`,
@@ -339,18 +310,39 @@ describe("bot/callbacks/settings-callback-handler", () => {
       `${t("settings.assistant_footer.label")}: ${t("settings.value.on")}`,
     );
     expect(defined(opts?.reply_markup?.inline_keyboard[4]?.[0]).text).toBe(
-      `${t("settings.pin_session_dashboard.label")}: ${t("settings.value.on")}`,
-    );
-    expect(defined(opts?.reply_markup?.inline_keyboard[5]?.[0]).text).toBe(
       `${t("settings.background_notifications.label")}: ${t("settings.value.on")}`,
     );
-    expect(defined(opts?.reply_markup?.inline_keyboard[6]?.[0]).text).toBe(
+    expect(defined(opts?.reply_markup?.inline_keyboard[5]?.[0]).text).toBe(
       `${t("settings.tts.label")}: ${t("status.tts.off")}`,
     );
   });
 
+  it.each([
+    ["compact", "minimal", SETTINGS_RESPONSE_STREAMING_CALLBACK],
+    ["minimal", "full", SETTINGS_THINKING_CONTENT_CALLBACK],
+  ] as const)("cycles %s to %s with the right conditional rows", async (mode, next, secondRow) => {
+    mocked.getOutputModeMock.mockReturnValueOnce(mode).mockReturnValueOnce(next);
+    activateSettingsMenu();
+    const ctx = createCallbackContext(SETTINGS_COMPACT_OUTPUT_CALLBACK);
+
+    await handleSettingsCallback(ctx, createDeps());
+
+    expect(mocked.setOutputModeMock).toHaveBeenCalledWith(next);
+    expect(mocked.setResponseStreamingModeMock).not.toHaveBeenCalled();
+    const [, opts] = defined(vi.mocked(ctx.editMessageText).mock.calls[0]);
+    const rows = defined(opts?.reply_markup?.inline_keyboard);
+    expect(rows[0]?.[0]?.text).toBe(`${t("settings.output_mode")}: ${t(`settings.output_mode.${next}`)}`);
+    expect(rows[1]?.[0]).toMatchObject({ callback_data: secondRow });
+    const callbacks = rows.flat().map((button) => "callback_data" in button && button.callback_data);
+    expect(callbacks).not.toContain(SETTINGS_DELETE_PROGRESS_ON_FINISH_CALLBACK);
+    if (next === "minimal") {
+      expect(callbacks).not.toContain(SETTINGS_DIFF_FILES_CALLBACK);
+      expect(callbacks).not.toContain(SETTINGS_THINKING_CONTENT_CALLBACK);
+    }
+  });
+
   it("toggles delete progress on finish and returns to settings menu", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(true);
+    mocked.getOutputModeMock.mockReturnValue("compact");
     mocked.getDeleteCompactProgressOnFinishMock
       .mockReturnValueOnce(false)
       .mockReturnValueOnce(true);
@@ -372,7 +364,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
   });
 
   it("toggles thinking content and returns to settings menu", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+    mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getShowThinkingContentMock.mockReturnValueOnce(true).mockReturnValueOnce(false);
     mocked.getTtsModeMock.mockReturnValue("off");
     activateSettingsMenu();
@@ -392,7 +384,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
   });
 
   it("toggles diff file attachments and returns to settings menu", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+    mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getSendDiffFileAttachmentsMock.mockReturnValueOnce(true).mockReturnValueOnce(false);
     mocked.getTtsModeMock.mockReturnValue("off");
@@ -412,10 +404,16 @@ describe("bot/callbacks/settings-callback-handler", () => {
     );
   });
 
-  it("toggles response streaming mode and returns to settings menu", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+  it.each([
+    ["edit", "draft", "full", 3],
+    ["draft", "off", "full", 3],
+    ["draft", "off", "compact", 2],
+    ["off", "edit", "compact", 2],
+    ["off", "edit", "minimal", 1],
+  ] as const)("cycles %s to %s and redraws the settings row in %s", async (mode, next, output, row) => {
+    mocked.getOutputModeMock.mockReturnValue(output);
     mocked.getShowThinkingContentMock.mockReturnValue(true);
-    mocked.getResponseStreamingModeMock.mockReturnValueOnce("edit").mockReturnValueOnce("draft");
+    mocked.getResponseStreamingModeMock.mockReturnValueOnce(mode).mockReturnValueOnce(next);
     mocked.getTtsModeMock.mockReturnValue("off");
     activateSettingsMenu();
     const ctx = createCallbackContext(SETTINGS_RESPONSE_STREAMING_CALLBACK);
@@ -423,18 +421,19 @@ describe("bot/callbacks/settings-callback-handler", () => {
     const result = await handleSettingsCallback(ctx, createDeps());
 
     expect(result).toBe(true);
-    expect(mocked.setResponseStreamingModeMock).toHaveBeenCalledWith("draft");
+    expect(mocked.setResponseStreamingModeMock).toHaveBeenCalledWith(next);
+    expect(mocked.setOutputModeMock).not.toHaveBeenCalled();
     expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: t("settings.saved") });
     const call = defined(vi.mocked(ctx.editMessageText).mock.calls[0]);
     const [text, opts] = call;
     expect(text).toBe(t("settings.menu.title"));
-    expect(defined(opts?.reply_markup?.inline_keyboard[3]?.[0]).text).toBe(
-      `${t("settings.response_streaming.label")}: ${t("settings.response_streaming.draft")}`,
+    expect(defined(opts?.reply_markup?.inline_keyboard[row]?.[0]).text).toBe(
+      `${t("settings.response_streaming.label")}: ${t(`settings.response_streaming.${next}`)}`,
     );
   });
 
   it("toggles assistant footer and returns to settings menu", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+    mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getShowAssistantRunFooterMock.mockReturnValueOnce(true).mockReturnValueOnce(false);
     mocked.getTtsModeMock.mockReturnValue("off");
@@ -455,7 +454,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
   });
 
   it("toggles notifications from other sessions and returns to settings menu", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+    mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getShowBackgroundSessionNotificationsMock
       .mockReturnValueOnce(true)
@@ -472,13 +471,13 @@ describe("bot/callbacks/settings-callback-handler", () => {
     const call = defined(vi.mocked(ctx.editMessageText).mock.calls[0]);
     const [text, opts] = call;
     expect(text).toBe(t("settings.menu.title"));
-    expect(defined(opts?.reply_markup?.inline_keyboard[6]?.[0]).text).toBe(
+    expect(defined(opts?.reply_markup?.inline_keyboard[5]?.[0]).text).toBe(
       `${t("settings.background_notifications.label")}: ${t("settings.value.off")}`,
     );
   });
 
   it("toggles the prompt queue setting and returns to settings menu", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+    mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getTtsModeMock.mockReturnValue("off");
     mocked.getPromptQueueModeMock.mockReturnValueOnce("off").mockReturnValueOnce("queue");
@@ -493,7 +492,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
     const call = defined(vi.mocked(ctx.editMessageText).mock.calls[0]);
     const [text, opts] = call;
     expect(text).toBe(t("settings.menu.title"));
-    expect(defined(opts?.reply_markup?.inline_keyboard[8]?.[0]).text).toBe(
+    expect(defined(opts?.reply_markup?.inline_keyboard[7]?.[0]).text).toBe(
       `${t("settings.prompt_queue.label")}: ${t("settings.value.on")}`,
     );
   });
@@ -520,7 +519,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
       "cycles $current to $next on a V2 server",
       async ({ current, next, label }) => {
         mocked.serverVersion = "v2";
-        mocked.getCompactOutputModeMock.mockReturnValue(false);
+        mocked.getOutputModeMock.mockReturnValue("full");
         mocked.getTtsModeMock.mockReturnValue("off");
         mocked.getPromptQueueModeMock.mockReturnValueOnce(current).mockReturnValueOnce(next);
         activateSettingsMenu();
@@ -534,7 +533,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
     );
 
     it("toggles the bot queue off on a V1 server", async () => {
-      mocked.getCompactOutputModeMock.mockReturnValue(false);
+      mocked.getOutputModeMock.mockReturnValue("full");
       mocked.getTtsModeMock.mockReturnValue("off");
       mocked.getPromptQueueModeMock.mockReturnValueOnce("queue").mockReturnValueOnce("off");
       activateSettingsMenu();
@@ -551,7 +550,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
 
   it("cycles TTS mode and returns to settings menu", async () => {
     mocked.isTtsConfiguredMock.mockReturnValue(true);
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+      mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getTtsModeMock.mockReturnValueOnce("off").mockReturnValueOnce("all");
     activateSettingsMenu();
@@ -565,7 +564,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
     const call = defined(vi.mocked(ctx.editMessageText).mock.calls[0]);
     const [text, opts] = call;
     expect(text).toBe(t("settings.menu.title"));
-    expect(defined(opts?.reply_markup?.inline_keyboard[7]?.[0]).text).toBe(
+    expect(defined(opts?.reply_markup?.inline_keyboard[6]?.[0]).text).toBe(
       `${t("settings.tts.label")}: ${t("status.tts.all")}`,
     );
   });
@@ -589,7 +588,7 @@ describe("bot/callbacks/settings-callback-handler", () => {
 
   it("allows cycling TTS to off when TTS is not configured", async () => {
     mocked.isTtsConfiguredMock.mockReturnValue(false);
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
+    mocked.getOutputModeMock.mockReturnValue("full");
     mocked.getShowThinkingContentMock.mockReturnValue(true);
     mocked.getTtsModeMock.mockReturnValueOnce("auto").mockReturnValueOnce("off");
     activateSettingsMenu();
@@ -603,53 +602,13 @@ describe("bot/callbacks/settings-callback-handler", () => {
     expect(ctx.editMessageText).toHaveBeenCalledTimes(1);
   });
 
-  it("toggles pin session dashboard and applies it immediately", async () => {
-    mocked.getCompactOutputModeMock.mockReturnValue(false);
-    mocked.getShowThinkingContentMock.mockReturnValue(true);
-    mocked.getTtsModeMock.mockReturnValue("off");
-    mocked.getPinnedDashboardEnabledMock.mockReturnValueOnce(true).mockReturnValueOnce(false);
+  it("does not act on a retired dashboard pin callback", async () => {
     activateSettingsMenu();
-    const ctx = createCallbackContext(SETTINGS_PIN_SESSION_DASHBOARD_CALLBACK);
+    const ctx = createCallbackContext("settings:pin_session_dashboard");
 
     const result = await handleSettingsCallback(ctx, createDeps());
 
     expect(result).toBe(true);
-    expect(mocked.applyPinnedDashboardEnabledMock).toHaveBeenCalledWith(false);
-    expect(mocked.setPinnedDashboardEnabledMock).toHaveBeenCalledWith(false);
-    expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: t("settings.saved") });
-    const call = defined(vi.mocked(ctx.editMessageText).mock.calls[0]);
-    const [, opts] = call;
-    expect(defined(opts?.reply_markup?.inline_keyboard[5]?.[0]).text).toBe(
-      `${t("settings.pin_session_dashboard.label")}: ${t("settings.value.off")}`,
-    );
-  });
-
-  it("corrects a dashboard turned on to the session's loaded values after saving", async () => {
-    mocked.refreshSessionValuesMock.mockReset();
-    mocked.refreshSessionValuesMock.mockResolvedValue(undefined);
-    mocked.getPinnedDashboardEnabledMock.mockReturnValueOnce(false);
-    activateSettingsMenu();
-    const ctx = createCallbackContext(SETTINGS_PIN_SESSION_DASHBOARD_CALLBACK);
-
-    await handleSettingsCallback(ctx, createDeps());
-
-    expect(mocked.applyPinnedDashboardEnabledMock).toHaveBeenCalledWith(true);
-    expect(mocked.setPinnedDashboardEnabledMock).toHaveBeenCalledWith(true);
-    expect(mocked.refreshSessionValuesMock).toHaveBeenCalledOnce();
-    expect(mocked.setPinnedDashboardEnabledMock.mock.invocationCallOrder[0]).toBeLessThan(
-      defined(mocked.refreshSessionValuesMock.mock.invocationCallOrder[0]),
-    );
-  });
-
-  it("does not persist pin session dashboard when applying it fails", async () => {
-    mocked.applyPinnedDashboardEnabledMock.mockRejectedValue(new Error("pin failed"));
-    activateSettingsMenu();
-    const ctx = createCallbackContext(SETTINGS_PIN_SESSION_DASHBOARD_CALLBACK);
-
-    const result = await handleSettingsCallback(ctx, createDeps());
-
-    expect(result).toBe(true);
-    expect(mocked.setPinnedDashboardEnabledMock).not.toHaveBeenCalled();
     expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: t("callback.processing_error") });
     expect(ctx.editMessageText).not.toHaveBeenCalled();
   });
@@ -671,25 +630,6 @@ describe("bot/callbacks/settings-callback-handler", () => {
 
     expect(result).toBe(true);
     expect(ctx.answerCallbackQuery).toHaveBeenCalledWith({ text: t("callback.processing_error") });
-  });
-});
-
-describe("pin session dashboard labels", () => {
-  it("uses the settled labels in each dictionary", () => {
-    expect(en["settings.pin_session_dashboard.label"]).toBe("Pin session dashboard");
-    expect(ru["settings.pin_session_dashboard.label"]).toBe("Закреплять дашборд сессии");
-    for (const [dictionary, label] of [
-      [ar, "تثبيت لوحة معلومات الجلسة"],
-      [de, "Sitzungsdashboard anheften"],
-      [es, "Fijar el panel de la sesión"],
-      [fr, "Épingler le tableau de bord de la session"],
-      [itLocale, "Fissa il pannello della sessione"],
-      [ko, "세션 대시보드 고정"],
-      [pt, "Fixar o painel da sessão"],
-      [zh, "置顶会话仪表盘"],
-    ] as const) {
-      expect(dictionary["settings.pin_session_dashboard.label"]).toBe(label);
-    }
   });
 });
 

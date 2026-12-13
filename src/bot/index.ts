@@ -1,6 +1,6 @@
 import { Bot, Context } from "grammy";
 import { config } from "../config.js";
-import { getCurrentProject } from "../app/stores/settings-store.js";
+import { getCurrentProject, setSelectionChangeListener } from "../app/stores/settings-store.js";
 import type { AppContainer } from "../app/bootstrap/app-container.js";
 import {
   configureAttachPresentation,
@@ -28,8 +28,15 @@ import {
   registerCommandRouter,
 } from "./routers/command-router.js";
 import { registerMessageRouter } from "./routers/message-router.js";
+import { MediaGroupAttachmentHandler } from "./handlers/media-group-handler.js";
 import { createAttachPresentation } from "./services/attach-presentation.js";
 import { createTelegramBotOptions } from "./telegram-client-options.js";
+import { retireDashboardCard } from "./dashboard/dashboard-card.js";
+import { getDashboardSelection } from "./keyboards/dashboard-button.js";
+import {
+  readOpenCodeConnection,
+  updateOpenCodeConnectionNotice,
+} from "./services/opencode-connection-notice.js";
 
 const TRANSIENT_RETRY_SAFE_TELEGRAM_METHODS = new Set([
   "editMessageReplyMarkup",
@@ -110,7 +117,13 @@ export function createBot(
   const botOptions = createTelegramBotOptions(config.telegram);
   const bot = new Bot(config.telegram.token, botOptions);
 
+  container.keyboardManager.beginStartup();
   configureAttachPresentation(createAttachPresentation(container));
+  setSelectionChangeListener(() => {
+    retireDashboardCard(bot.api, container.dashboardCardManager);
+    container.sessionMetricsManager.clear();
+    if (container.keyboardManager.isInitialized()) container.keyboardManager.clearContext();
+  });
 
   container.setTelegramContext(bot, config.telegram.allowedUserId);
 
@@ -118,10 +131,19 @@ export function createBot(
   initializePromptHandover({ ...container, bot }, dispatchNextQueuedPrompt);
 
   container.setReadyRestoreHandler(async (reason) => {
+    const chatId = config.telegram.allowedUserId;
+    if (reason.startsWith("opencode_start_") || container.opencodeReadyLifecycle.startingManually) {
+      await updateOpenCodeConnectionNotice(chatId, container, true);
+    } else {
+      safeBackgroundTask({
+        taskName: "bot.opencodeConnectionReady",
+        task: () => updateOpenCodeConnectionNotice(chatId, container),
+      });
+    }
     const restored = await restoreAttachedCurrentSession({
       ...container,
       bot,
-      chatId: config.telegram.allowedUserId,
+      chatId,
       forceFullRestore: true,
     });
     refreshModelViewsAfterLateCatalogSettle(container, reason);
@@ -131,12 +153,8 @@ export function createBot(
       return;
     }
 
-    const currentProject = getCurrentProject();
-    if (config.bot.trackBackgroundSessions && currentProject?.worktree) {
-      await container.ensureEventSubscription(currentProject.worktree);
-      logger.info(
-        `[Bot] Started background session tracking after OpenCode ready: reason=${reason}, directory=${currentProject.worktree}`,
-      );
+    if (config.bot.trackBackgroundSessions) {
+      await container.ensureEventSubscription(getCurrentProject()?.worktree);
     }
   });
 
@@ -149,7 +167,11 @@ export function createBot(
       const timeSinceLast = now - lastGetUpdatesTime;
       logger.debug(`[Bot API] getUpdates called (${timeSinceLast}ms since last)`);
       lastGetUpdatesTime = now;
-      return prev(method, payload, signal);
+      const response = await prev(method, payload, signal);
+      if (!isTelegramApiErrorResponse(response)) {
+        void container.keyboardManager.flushConnectionNotices(config.telegram.allowedUserId);
+      }
+      return response;
     }
 
     if (STARTUP_MANAGED_TELEGRAM_METHODS.has(method)) {
@@ -214,12 +236,17 @@ export function createBot(
   bot.use(staleUpdateMiddleware);
   bot.on("message:rich_message", normalizeRichMessage);
   bot.use((ctx, next) => ensureCommandsInitialized(ctx, next, localCommandRegistry));
-  const guardDeps = { ...container, localCommandRegistry };
+  const mediaGroups = new MediaGroupAttachmentHandler({ ...container, bot });
+  const guardDeps = {
+    ...container,
+    localCommandRegistry,
+    rejectCompactionAlbum: (ctx: Context) => mediaGroups.rejectDuringCompaction(ctx),
+  };
   bot.use((ctx, next) => interactionGuardMiddleware(ctx, next, guardDeps));
 
   registerCommandRouter(bot, { container, localCommandRegistry });
   registerCallbackRouter(bot, { container });
-  registerMessageRouter(bot, { container });
+  registerMessageRouter(bot, { container, mediaGroups });
 
   safeBackgroundTask({
     taskName: "bot.clearGlobalCommands",
@@ -262,14 +289,23 @@ export function restoreFollowedSessionOnPollingStart(
   bot: Bot<Context>,
   container: AppContainer,
 ): void {
+  const chatId = config.telegram.allowedUserId;
+  const { attachManager, keyboardManager } = container;
+  keyboardManager.initialize(bot.api, chatId);
   safeBackgroundTask({
     taskName: "bot.restoreAfterPollingStart",
-    task: () =>
-      restoreAttachedCurrentSession({
-        ...container,
-        bot,
-        chatId: config.telegram.allowedUserId,
-        forceFullRestore: true,
-      }),
+    task: async () => {
+      if (config.bot.trackBackgroundSessions) {
+        await container.ensureEventSubscription(getCurrentProject()?.worktree);
+      }
+      let status = await readOpenCodeConnection(container);
+      if (status.connection && getDashboardSelection().session) {
+        await restoreAttachedCurrentSession({ ...container, bot, chatId, forceFullRestore: true });
+        status = await readOpenCodeConnection(container);
+      }
+      await keyboardManager.sendStartupUpdate(chatId, status, (session) =>
+        attachManager.isAttachedSession(session.id, session.directory),
+      );
+    },
   });
 }

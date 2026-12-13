@@ -2,19 +2,17 @@ import type { Context } from "grammy";
 import type { AppContainer } from "../../app/bootstrap/app-container.js";
 import { isTtsConfigured } from "../../app/services/tts-service.js";
 import {
-  getCompactOutputMode,
   getDeleteCompactProgressOnFinish,
+  getOutputMode,
   getPromptQueueMode,
   getResponseStreamingMode,
   getSendDiffFileAttachments,
-  getPinnedDashboardEnabled,
   getShowAssistantRunFooter,
   getShowBackgroundSessionNotifications,
   getShowThinkingContent,
   getTtsMode,
-  setCompactOutputMode,
   setDeleteCompactProgressOnFinish,
-  setPinnedDashboardEnabled,
+  setOutputMode,
   setPromptQueueMode,
   setShowBackgroundSessionNotifications,
   setResponseStreamingMode,
@@ -29,7 +27,6 @@ import {
 import { t } from "../../i18n/index.js";
 import { opencodeServerVersion } from "../../opencode/client.js";
 import { logger } from "../../utils/logger.js";
-import { safeBackgroundTask } from "../../utils/safe-background-task.js";
 import { appendInlineMenuCancelButton, ensureActiveInlineMenu } from "../menus/inline-menu.js";
 import {
   buildSettingsMenuView,
@@ -39,7 +36,6 @@ import {
   SETTINGS_COMPACT_OUTPUT_CALLBACK,
   SETTINGS_DELETE_PROGRESS_ON_FINISH_CALLBACK,
   SETTINGS_DIFF_FILES_CALLBACK,
-  SETTINGS_PIN_SESSION_DASHBOARD_CALLBACK,
   SETTINGS_PROMPT_QUEUE_CALLBACK,
   SETTINGS_RESPONSE_STREAMING_CALLBACK,
   SETTINGS_THINKING_CONTENT_CALLBACK,
@@ -84,10 +80,12 @@ function getNextPromptQueueMode(mode: PromptQueueMode): PromptQueueMode {
 }
 
 function getNextResponseStreamingMode(mode: ResponseStreamingMode): ResponseStreamingMode {
-  return mode === "edit" ? "draft" : "edit";
+  if (mode === "edit") return "draft";
+  if (mode === "draft") return "off";
+  return "edit";
 }
 
-export type SettingsCallbackDeps = Pick<AppContainer, "interactionManager" | "pinnedMessageManager">;
+export type SettingsCallbackDeps = Pick<AppContainer, "interactionManager">;
 
 export async function handleSettingsCallback(
   ctx: Context,
@@ -106,7 +104,8 @@ export async function handleSettingsCallback(
 
   try {
     if (callbackData === SETTINGS_COMPACT_OUTPUT_CALLBACK) {
-      setCompactOutputMode(!getCompactOutputMode());
+      const mode = getOutputMode();
+      setOutputMode(mode === "full" ? "compact" : mode === "compact" ? "minimal" : "full");
       const { text, keyboard } = buildSettingsMenuView();
       await ctx.answerCallbackQuery({ text: t("settings.saved") });
       await ctx.editMessageText(text, {
@@ -167,29 +166,6 @@ export async function handleSettingsCallback(
 
     if (callbackData === SETTINGS_ASSISTANT_FOOTER_CALLBACK) {
       setShowAssistantRunFooter(!getShowAssistantRunFooter());
-      const { text, keyboard } = buildSettingsMenuView();
-      await ctx.answerCallbackQuery({ text: t("settings.saved") });
-      await ctx.editMessageText(text, {
-        reply_markup: appendInlineMenuCancelButton(keyboard, "settings"),
-      });
-      return true;
-    }
-
-    if (callbackData === SETTINGS_PIN_SESSION_DASHBOARD_CALLBACK) {
-      const nextEnabled = !getPinnedDashboardEnabled();
-      const chatId = ctx.chat?.id ?? ctx.callbackQuery?.message?.chat?.id;
-      if (ctx.api && chatId !== undefined) {
-        deps.pinnedMessageManager.initialize(ctx.api, chatId);
-      }
-      await deps.pinnedMessageManager.applyPinnedDashboardEnabled(nextEnabled);
-      setPinnedDashboardEnabled(nextEnabled);
-      if (nextEnabled) {
-        // Sent at once from what the bot holds; corrected once the session's values load.
-        safeBackgroundTask({
-          taskName: "settings.refreshPinnedDashboard",
-          task: () => deps.pinnedMessageManager.refreshSessionValues(),
-        });
-      }
       const { text, keyboard } = buildSettingsMenuView();
       await ctx.answerCallbackQuery({ text: t("settings.saved") });
       await ctx.editMessageText(text, {

@@ -3,6 +3,7 @@ import { defined } from "../helpers/defined.js";
 import { createMainKeyboard } from "../../src/bot/keyboards/main-reply-keyboard.js";
 import {
   AGENT_MODE_BUTTON_TEXT_PATTERN,
+  DASHBOARD_BUTTON_TEXT_PATTERN,
   isReplyKeyboardButtonText,
   MODEL_BUTTON_TEXT_PATTERN,
   QUEUED_PROMPT_BUTTON_TEXT_PATTERN,
@@ -21,7 +22,7 @@ describe("bot/message-patterns", () => {
       modelID: "openai/gpt-4o",
     });
 
-    const modelButtonText = getButtonText(defined(keyboard.keyboard[1]?.[0]));
+    const modelButtonText = getButtonText(defined(keyboard.keyboard[2]?.[0]));
     expect(modelButtonText).toMatch(MODEL_BUTTON_TEXT_PATTERN);
   });
 
@@ -39,7 +40,7 @@ describe("bot/message-patterns", () => {
       modelID: "openai/gpt-4o",
     });
 
-    const variantButtonText = getButtonText(defined(keyboard.keyboard[1]?.[1]));
+    const variantButtonText = getButtonText(defined(keyboard.keyboard[2]?.[1]));
     expect(variantButtonText).toMatch(VARIANT_BUTTON_TEXT_PATTERN);
     expect("💭 Default").toMatch(VARIANT_BUTTON_TEXT_PATTERN);
   });
@@ -48,6 +49,11 @@ describe("bot/message-patterns", () => {
     expect("Create a migration plan").not.toMatch(MODEL_BUTTON_TEXT_PATTERN);
     expect("Create a migration plan").not.toMatch(AGENT_MODE_BUTTON_TEXT_PATTERN);
     expect("Create a migration plan").not.toMatch(VARIANT_BUTTON_TEXT_PATTERN);
+  });
+
+  it("recognises the bracketed dashboard label but not the unreleased format", () => {
+    expect("📋 [project…] Session").toMatch(DASHBOARD_BUTTON_TEXT_PATTERN);
+    expect("📋 project · Session").not.toMatch(DASHBOARD_BUTTON_TEXT_PATTERN);
   });
 
   it("matches current and legacy agent button labels with extra descriptors", () => {
@@ -82,9 +88,10 @@ describe("bot/message-patterns", () => {
     );
 
     expect(isReplyKeyboardButtonText(getButtonText(defined(keyboard.keyboard[0]?.[0])))).toBe(true);
-    expect(isReplyKeyboardButtonText(getButtonText(defined(keyboard.keyboard[0]?.[1])))).toBe(true);
     expect(isReplyKeyboardButtonText(getButtonText(defined(keyboard.keyboard[1]?.[0])))).toBe(true);
     expect(isReplyKeyboardButtonText(getButtonText(defined(keyboard.keyboard[1]?.[1])))).toBe(true);
+    expect(isReplyKeyboardButtonText(getButtonText(defined(keyboard.keyboard[2]?.[0])))).toBe(true);
+    expect(isReplyKeyboardButtonText(getButtonText(defined(keyboard.keyboard[2]?.[1])))).toBe(true);
     expect(isReplyKeyboardButtonText(formatQueuedPromptButtonLabel(1, "queued"))).toBe(true);
     expect(isReplyKeyboardButtonText("Create a migration plan")).toBe(false);
   });

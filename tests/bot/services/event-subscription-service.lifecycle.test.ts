@@ -8,12 +8,14 @@ import { resetSingletonState } from "../../helpers/reset-singleton-state.js";
 import { defined } from "../../helpers/defined.js";
 import { createTestAppContainer } from "../../helpers/app-container.js";
 import type { AppContainer } from "../../../src/app/bootstrap/app-container.js";
+import type { ResponseStreamingMode } from "../../../src/app/types/settings.js";
 
 const mocked = vi.hoisted(() => ({
   subscribeToEvents: vi.fn(),
   stopEventListening: vi.fn(),
   reconcileBusyState: vi.fn(),
   fetchSessionTitle: vi.fn(),
+  getSession: vi.fn(),
   loadRecentSessionDirectories: vi.fn(),
   reconciliationStreamer: {
     current: null as { hasActiveStream(sessionId: string): boolean } | null,
@@ -78,12 +80,12 @@ function createFakeBot(): { bot: Bot<Context>; api: FakeBotApi } {
   return { bot: { api } as unknown as Bot<Context>, api };
 }
 
-function emitAssistantMessage(aggregator: Aggregator): void {
+function emitAssistantMessage(aggregator: Aggregator, messageId = "message-1"): void {
   aggregator.processEvent({
     type: "message.updated",
     properties: {
       info: {
-        id: "message-1",
+        id: messageId,
         sessionID: "session-1",
         role: "assistant",
         time: { created: Date.now() },
@@ -92,14 +94,14 @@ function emitAssistantMessage(aggregator: Aggregator): void {
   } as unknown as Event);
 }
 
-function emitAssistantTextPart(aggregator: Aggregator, text: string): void {
+function emitAssistantTextPart(aggregator: Aggregator, text: string, messageId = "message-1"): void {
   aggregator.processEvent({
     type: "message.part.updated",
     properties: {
       part: {
         id: "text-1",
         sessionID: "session-1",
-        messageID: "message-1",
+        messageID: messageId,
         type: "text",
         text,
       },
@@ -107,18 +109,23 @@ function emitAssistantTextPart(aggregator: Aggregator, text: string): void {
   } as unknown as Event);
 }
 
-function emitAssistantCompleted(aggregator: Aggregator): void {
+function emitAssistantCompleted(
+  aggregator: Aggregator,
+  messageId = "message-1",
+  failed = false,
+): void {
   aggregator.processEvent({
     type: "message.updated",
     properties: {
       info: {
-        id: "message-1",
+        id: messageId,
         sessionID: "session-1",
         role: "assistant",
         agent: "test-agent",
         providerID: "test-provider",
         modelID: "test-model",
         time: { created: Date.now() - 1000, completed: Date.now() },
+        ...(failed ? { error: { name: "UnknownError", data: { message: "Failed" } } } : {}),
       },
     },
   } as unknown as Event);
@@ -205,14 +212,14 @@ function hasActiveStream(sessionId: string): boolean {
 }
 
 /** Feeds raw events to the handler the service passed to subscribeToEvents. */
-function getEventDispatcher(): (event: unknown) => void {
+function getEventDispatcher(): (event: unknown, directory?: string) => void {
   const subscription = mocked.subscribeToEvents.mock.calls.at(-1);
   if (!subscription) {
     throw new Error("subscribeToEvents was never called");
   }
 
   const handler = subscription[1] as (envelope: { directory: string; event: unknown }) => void;
-  return (event) => handler({ directory: "D:/repo", event });
+  return (event, directory = "D:/repo") => handler({ directory, event });
 }
 
 function emitExternalUserMessage(aggregator: Aggregator, text: string): void {
@@ -268,10 +275,13 @@ describe("bot/services/event-subscription-service lifecycle", () => {
     mocked.reconcileBusyState.mockReset();
     mocked.fetchSessionTitle.mockReset();
     mocked.fetchSessionTitle.mockImplementation(async (session: { title: string }) => session.title);
+    mocked.getSession.mockReset().mockResolvedValue({ data: undefined });
     mocked.loadRecentSessionDirectories.mockReset();
     mocked.loadRecentSessionDirectories.mockResolvedValue(["D:/repo"]);
     mocked.subscribeToEvents.mockResolvedValue(undefined);
     mocked.reconciliationStreamer.current = null;
+    const { opencodeClient } = await import("../../../src/opencode/client.js");
+    vi.spyOn(opencodeClient.session, "get").mockImplementation(mocked.getSession);
 
     const [settingsStore, abortSuppression] = await Promise.all([
       import("../../../src/app/stores/settings-store.js"),
@@ -296,7 +306,7 @@ describe("bot/services/event-subscription-service lifecycle", () => {
 
   async function setupService(
     options: {
-      responseStreamingMode?: "edit" | "draft";
+      responseStreamingMode?: ResponseStreamingMode;
       showAssistantRunFooter?: boolean;
       startAssistantRun?: boolean;
     } = {},
@@ -305,6 +315,7 @@ describe("bot/services/event-subscription-service lifecycle", () => {
     summaryAggregator: Aggregator;
     service: {
       setTelegramContext(bot: Bot<Context> | null, chatId: number | null): void;
+      ensureEventSubscription(directory?: string): Promise<void>;
       clearRuntimeState(reason: string): void;
       cleanup(reason: string): void;
     };
@@ -326,7 +337,7 @@ describe("bot/services/event-subscription-service lifecycle", () => {
       title: "Test session",
       directory: "D:/repo",
     });
-    settingsStore.setCompactOutputMode(false);
+    settingsStore.setOutputMode("full");
     settingsStore.setSendDiffFileAttachments(false);
     settingsStore.setResponseStreamingMode(options.responseStreamingMode ?? "edit");
     settingsStore.setShowThinkingContent(true);
@@ -770,6 +781,53 @@ describe("bot/services/event-subscription-service lifecycle", () => {
   });
 
   describe("streaming mode switching", () => {
+    it("keeps the new session's capture while a session-pick clear is deferred", async () => {
+      const { api } = await setupService({ responseStreamingMode: "off" });
+      const { summaryAggregator } = activeContainer;
+      const settingsStore = await import("../../../src/app/stores/settings-store.js");
+      summaryAggregator.setSession("previous-session");
+      const hold = summaryAggregator.holdOutbound();
+      summaryAggregator.setSession("session-1");
+      emitAssistantMessage(summaryAggregator, "new-answer");
+      emitAssistantTextPart(summaryAggregator, "New session reply", "new-answer");
+
+      settingsStore.setResponseStreamingMode("edit");
+      await summaryAggregator.drainOutbound(0, hold);
+      await settle();
+      expect(countTelegramWrites(api)).toBe(0);
+      expect(hasActiveStream("session-1")).toBe(true);
+
+      emitAssistantCompleted(summaryAggregator, "new-answer");
+      await vi.waitFor(() =>
+        expect(collectSentTexts(api)).toEqual(["New session reply"]),
+      );
+    });
+
+    it("keeps an Off answer final-only after a switch, and streams the next answer", async () => {
+      const { api, summaryAggregator } = await setupService({ responseStreamingMode: "off" });
+      const settingsStore = await import("../../../src/app/stores/settings-store.js");
+
+      // The assistant message has started but hasn't produced text yet.
+      settingsStore.setResponseStreamingMode("edit");
+      emitAssistantTextPart(summaryAggregator, "Hidden partial");
+      await settle();
+      expect(hasActiveStream("session-1")).toBe(true);
+      expect(countTelegramWrites(api)).toBe(0);
+
+      emitAssistantTextPart(summaryAggregator, "Complete Off answer");
+      emitAssistantCompleted(summaryAggregator);
+      await vi.waitFor(() => {
+        expect(collectSentTexts(api)).toEqual(["Complete Off answer"]);
+        expect(hasActiveStream("session-1")).toBe(false);
+      });
+
+      emitAssistantMessage(summaryAggregator, "message-2");
+      emitAssistantTextPart(summaryAggregator, "Visible Edit partial", "message-2");
+      await vi.waitFor(() => {
+        expect(collectSentTexts(api)).toEqual(["Complete Off answer", "Visible Edit partial"]);
+      }, { timeout: STREAM_WAIT_TIMEOUT_MS });
+    });
+
     it("finishes an answer with the streamer it was started with after a switch to draft", async () => {
       const { api, summaryAggregator } = await setupService({ responseStreamingMode: "edit" });
       const settingsStore = await import("../../../src/app/stores/settings-store.js");
@@ -823,6 +881,54 @@ describe("bot/services/event-subscription-service lifecycle", () => {
       expect(api.editMessageText).not.toHaveBeenCalled();
       expect(defined(api.sendMessage.mock.calls[0]?.[1])).toBe("Partial answer, now complete");
     }, 30_000);
+  });
+
+  describe("Off reply lifecycle", () => {
+    it("sends each completed reply before idle and does not publish a failed step", async () => {
+      const { api, summaryAggregator } = await setupService({
+        responseStreamingMode: "off",
+        showAssistantRunFooter: true,
+        startAssistantRun: true,
+      });
+      emitAssistantTextPart(summaryAggregator, "First complete reply");
+      emitAssistantCompleted(summaryAggregator);
+      await vi.waitFor(() => expect(collectSentTexts(api)).toEqual(["First complete reply"]));
+
+      emitAssistantMessage(summaryAggregator, "message-2");
+      emitAssistantTextPart(summaryAggregator, "Second complete reply", "message-2");
+      emitAssistantCompleted(summaryAggregator, "message-2");
+      await vi.waitFor(() =>
+        expect(collectSentTexts(api)).toEqual(["First complete reply", "Second complete reply"]),
+      );
+
+      emitAssistantMessage(summaryAggregator, "message-3");
+      emitAssistantTextPart(summaryAggregator, "Unfinished reply", "message-3");
+      emitAssistantCompleted(summaryAggregator, "message-3", true);
+      emitSessionError(summaryAggregator, "Provider failed");
+      await vi.waitFor(() =>
+        expect(collectSentTexts(api).at(-1)).toContain("Provider failed"),
+      );
+
+      expect(collectSentTexts(api)).toHaveLength(3);
+      expect(api.sendMessageDraft).not.toHaveBeenCalled();
+      expect(api.editMessageText).not.toHaveBeenCalled();
+      expect(findFooterCalls(api)).toHaveLength(0);
+    });
+
+    it("does not revive interrupted text after switching modes and receiving late events", async () => {
+      const { api, summaryAggregator } = await setupService({ responseStreamingMode: "off" });
+      const settingsStore = await import("../../../src/app/stores/settings-store.js");
+      emitAssistantTextPart(summaryAggregator, "Unfinished reply");
+      emitSessionIdle(summaryAggregator, { interrupted: true, reason: "user" });
+      settingsStore.setResponseStreamingMode("draft");
+
+      emitAssistantTextPart(summaryAggregator, "Late unfinished snapshot");
+      emitAssistantCompleted(summaryAggregator);
+      await settle();
+
+      expect(countTelegramWrites(api)).toBe(0);
+      expect(hasActiveStream("session-1")).toBe(false);
+    });
   });
 
   describe("runtime state teardown", () => {
@@ -924,10 +1030,11 @@ describe("bot/services/event-subscription-service lifecycle", () => {
       { type: "session.status", properties: { sessionID: "session-9", status: { type: "idle" } } },
     ];
 
-    it("reconciles busy state on every server heartbeat", async () => {
+    it("reconciles the attached session on a heartbeat from the global stream", async () => {
       await setupService();
+      activeContainer.attachManager.attach("session-1", "D:/repo");
 
-      getEventDispatcher()({ type: "server.heartbeat", properties: {} });
+      getEventDispatcher()({ type: "server.heartbeat", properties: {} }, "D:/other");
 
       expect(mocked.reconcileBusyState).toHaveBeenCalledWith("D:/repo", expect.anything());
     });
@@ -974,9 +1081,18 @@ describe("bot/services/event-subscription-service lifecycle", () => {
       expect(attachManager.isBusy()).toBe(false);
     });
 
-    it("announces a background session that finished answering", async () => {
+    async function setupBackgroundNoticeService() {
       const { api } = await setupService();
-      const dispatch = getEventDispatcher();
+      const { setCurrentProject } = await import("../../../src/app/stores/settings-store.js");
+      setCurrentProject({ id: "project-1", name: "repo", worktree: "D:/repo" });
+      return { api, dispatch: getEventDispatcher() };
+    }
+
+    it("announces a background root session that finished answering", async () => {
+      const { api, dispatch } = await setupBackgroundNoticeService();
+      mocked.getSession.mockResolvedValue({
+        data: { id: "session-9", title: "Background work", directory: "D:/repo" },
+      });
 
       dispatch({
         type: "session.created",
@@ -997,9 +1113,158 @@ describe("bot/services/event-subscription-service lifecycle", () => {
       expect(defined(api.sendMessage.mock.calls[0])[2]).toHaveProperty("reply_markup");
     });
 
+    it("delivers a worktree reply when selection clears between completion and idle", async () => {
+      const { api, service } = await setupService();
+      const { setCurrentProject, clearProject, clearSession } =
+        await import("../../../src/app/stores/settings-store.js");
+      setCurrentProject({ id: "project-1", name: "repo", worktree: "D:/repo" });
+      const directory = "D:/worktrees/linked";
+      mocked.getSession.mockResolvedValue({
+        data: { id: "session-9", title: "Background work", directory },
+      });
+      const [completed, idle] = idleEvents;
+      getEventDispatcher()(completed, directory);
+
+      clearSession();
+      clearProject();
+      await service.ensureEventSubscription();
+      getEventDispatcher()(idle, directory);
+      getEventDispatcher()(completed, directory);
+      getEventDispatcher()(idle, directory);
+
+      await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledTimes(1));
+      expect(defined(api.sendMessage.mock.calls[0]?.[1])).toContain("[linked] Background work");
+      expect(mocked.getSession).toHaveBeenCalledExactlyOnceWith({ sessionID: "session-9", directory });
+    });
+
+    it.each(["before sending", "during an accepted send"])(
+      "hands off a followed reply only if it did not reach Telegram after switching %s",
+      async (timing) => {
+        const { api, service, summaryAggregator } = await setupService({
+          responseStreamingMode: "off",
+        });
+        const { setCurrentProject, clearSession, setSessionReplyReadState, getSessionReplyReadState } =
+          await import("../../../src/app/stores/settings-store.js");
+        await setSessionReplyReadState({ baselineAt: 1, sessions: {} });
+        mocked.getSession.mockResolvedValue({
+          data: { id: "session-1", title: "Test session", directory: "D:/repo" },
+        });
+        const completeLiveSend = timing === "during an accepted send";
+        let acceptSend!: (value: { message_id: number }) => void;
+        if (completeLiveSend) {
+          api.sendMessage.mockReturnValueOnce(new Promise((resolve) => { acceptSend = resolve; }));
+        }
+        emitAssistantTextPart(summaryAggregator, "Foreground answer");
+        const completedAt = Date.now();
+        getEventDispatcher()({
+          type: "message.updated",
+          properties: {
+            info: {
+              id: "message-1", sessionID: "session-1", role: "assistant",
+              time: { completed: completedAt },
+            },
+          },
+        });
+        if (completeLiveSend) await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledOnce());
+
+        clearSession();
+        setCurrentProject({ id: "other", name: "other", worktree: "D:/other" });
+        summaryAggregator.setSession("new-session");
+        await service.ensureEventSubscription("D:/other");
+        getEventDispatcher()({ type: "session.idle", properties: { sessionID: "session-1" } });
+        if (completeLiveSend) {
+          await settle();
+          expect(api.sendMessage).toHaveBeenCalledOnce();
+          acceptSend({ message_id: 100 });
+          await vi.waitFor(() => {
+            expect(getSessionReplyReadState()?.sessions["session-1"]?.readAt).toBe(completedAt);
+          });
+        } else {
+          await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledOnce());
+        }
+        await settle();
+
+        expect(api.sendMessage).toHaveBeenCalledOnce();
+        expect(defined(api.sendMessage.mock.calls[0]?.[1])).toContain(
+          completeLiveSend ? "Foreground answer" : "[repo] Test session",
+        );
+      },
+    );
+
+    it.each(["full text", "prefix only"])(
+      "checks what Edit streaming actually delivered before switching (%s)",
+      async (streamed) => {
+        const { api, service, summaryAggregator } = await setupService({
+          responseStreamingMode: "edit",
+        });
+        const { clearSession, setSessionReplyReadState, getSessionReplyReadState } =
+          await import("../../../src/app/stores/settings-store.js");
+        await setSessionReplyReadState({ baselineAt: 1, sessions: {} });
+        mocked.getSession.mockResolvedValue({
+          data: { id: "session-1", title: "Test session", directory: "D:/repo" },
+        });
+        const answer = "Complete foreground answer";
+        const fullTextShown = streamed === "full text";
+        emitAssistantTextPart(summaryAggregator, fullTextShown ? answer : "Complete foreground");
+        await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledOnce(), {
+          timeout: STREAM_WAIT_TIMEOUT_MS,
+        });
+
+        // The final edit itself is held and gets dropped by the selection change.
+        activeContainer.summaryAggregator.holdOutbound();
+        if (!fullTextShown) emitAssistantTextPart(summaryAggregator, answer);
+        const completedAt = Date.now();
+        getEventDispatcher()({
+          type: "message.updated",
+          properties: {
+            info: {
+              id: "message-1", sessionID: "session-1", role: "assistant",
+              time: { completed: completedAt },
+            },
+          },
+        });
+        clearSession();
+        summaryAggregator.setSession("new-session");
+        await service.ensureEventSubscription("D:/other");
+        getEventDispatcher()({ type: "session.idle", properties: { sessionID: "session-1" } });
+
+        if (fullTextShown) {
+          await vi.waitFor(() => {
+            expect(getSessionReplyReadState()?.sessions["session-1"]?.readAt).toBe(completedAt);
+          });
+        } else {
+          await vi.waitFor(() => expect(api.sendMessage).toHaveBeenCalledTimes(2));
+        }
+        await settle();
+        expect(api.sendMessage).toHaveBeenCalledTimes(fullTextShown ? 1 : 2);
+        if (!fullTextShown) {
+          expect(defined(api.sendMessage.mock.calls[1]?.[1])).toContain("[repo] Test session");
+        }
+      },
+      30_000,
+    );
+
+    it("does not announce a subagent whose parent was missing from the event stream", async () => {
+      const { api, dispatch } = await setupBackgroundNoticeService();
+      mocked.getSession.mockResolvedValue({
+        data: { id: "session-9", parentID: "session-1", title: "Subagent", directory: "D:/repo" },
+      });
+
+      dispatch({
+        type: "session.updated",
+        properties: { info: { id: "session-9", title: "Subagent", directory: "D:/repo" } },
+      });
+      for (const event of idleEvents) dispatch(event);
+
+      await vi.waitFor(() => expect(mocked.getSession).toHaveBeenCalledOnce());
+      expect(api.sendMessage).not.toHaveBeenCalled();
+    });
+
     it("labels an untitled background session as a new session, never by its id", async () => {
-      const { api } = await setupService();
-      const dispatch = getEventDispatcher();
+      const { api, dispatch } = await setupBackgroundNoticeService();
+      mocked.getSession.mockResolvedValue({
+        data: { id: "bg-session-123456", title: "", directory: "D:/repo" },
+      });
 
       dispatch({
         type: "message.updated",
@@ -1087,8 +1352,11 @@ describe("bot/services/event-subscription-service lifecycle", () => {
       );
     }, 30_000);
 
-    it("releases the session when the final answer cannot be delivered", async () => {
-      const { api, summaryAggregator } = await setupService({ startAssistantRun: true });
+    it.each(["edit", "off"] as const)("releases the session when the final %s answer cannot be delivered", async (mode) => {
+      const { api, summaryAggregator } = await setupService({
+        startAssistantRun: true,
+        responseStreamingMode: mode,
+      });
       const { foregroundSessionState, assistantRunState } = activeContainer;
       const { telegramOutageNoticeService } = await import(
         "../../../src/app/services/telegram-outage-notice-service.js"
@@ -1111,6 +1379,7 @@ describe("bot/services/event-subscription-service lifecycle", () => {
       expect(assistantRunState.finishRun("session-1", "assertion")).toBeNull();
       expect(clearSpy).not.toHaveBeenCalled();
       expect(markSpy).toHaveBeenCalled();
+      expect(api.sendMessage.mock.calls.filter((call) => call[1] === "Answer")).toHaveLength(1);
     }, 30_000);
   });
 

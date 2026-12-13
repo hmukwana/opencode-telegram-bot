@@ -2,7 +2,10 @@ import { Bot, Context } from "grammy";
 import type { Event } from "@opencode-ai/sdk/v2";
 import { config } from "../../config.js";
 import { opencodeServerVersion } from "../../opencode/client.js";
-import { getCurrentSession } from "../../app/services/session-service.js";
+import { getCurrentSession, reconcileSelectedSessionTitle } from "../../app/services/session-service.js";
+import type { SessionInfo } from "../../app/types/session.js";
+import { countToolCall } from "../../app/formatters/compact-summary-formatter.js";
+import { getDeleteCompactProgressOnFinish } from "../../app/stores/settings-store.js";
 import { restorePendingInteractionsAfterReconnect } from "../../app/services/attach-service.js";
 import { reconcileInboxPrompts } from "../../app/services/prompt-inbox-service.js";
 import { logger } from "../../utils/logger.js";
@@ -13,6 +16,7 @@ import type { AppContainer } from "../../app/bootstrap/app-container.js";
 import {
   stopEventListening,
   subscribeToEvents,
+  type EventCallback,
   type ReconnectInfo,
 } from "../../opencode/events.js";
 import { closeQuestionNotAnswered } from "../menus/question-menu.js";
@@ -30,13 +34,19 @@ import { registerInteractionHandlers } from "../events/handlers/interaction-hand
 import { registerSessionLifecycleHandlers } from "../events/handlers/session-lifecycle-handler.js";
 import { registerDashboardHandlers } from "../events/handlers/dashboard-handler.js";
 import { registerGoalHandlers } from "../events/handlers/goal-handler.js";
+import { registerManualCompactionPresentation } from "../events/handlers/manual-compaction-handler.js";
+import { getDashboardButtonLabel } from "../keyboards/dashboard-button.js";
+import { safeBackgroundTask } from "../../utils/safe-background-task.js";
+import { updateOpenCodeConnectionNotice } from "./opencode-connection-notice.js";
 
 export interface BotEventSubscriptionService {
-  ensureEventSubscription(directory: string): Promise<void>;
+  ensureEventSubscription(directory?: string): Promise<void>;
   setTelegramContext(bot: Bot<Context> | null, chatId: number | null): void;
   clearRuntimeState(reason: string): void;
   stopBackgroundOperations(reason: string, sessionId?: string): void;
   countBackgroundOperations(sessionId: string): number;
+  captureMinimalProgressEnd(sessionId: string): (() => Promise<void> | undefined) | undefined;
+  onAgentPromptShown(sessionId: string): void;
   interruptSubagents(reason: string): void;
   endRunLostWithServer(reason: string): Promise<void>;
   cleanup(reason: string): void;
@@ -52,12 +62,14 @@ export type EventSubscriptionServiceDeps = Pick<
   | "goalService"
   | "interactionManager"
   | "keyboardManager"
+  | "opencodeReadyLifecycle"
   | "permissionManager"
-  | "pinnedMessageManager"
   | "questionManager"
+  | "renameManager"
   | "scheduledTaskRuntime"
+  | "sessionMetricsManager"
   | "summaryAggregator"
->;
+> & Partial<Pick<AppContainer, "manualCompaction">>;
 
 /** The idle OpenCode sends for an interrupted execution, marked the way the V2 adapter does. */
 function buildInterruptedIdleEvents(sessionId: string): Event[] {
@@ -94,11 +106,33 @@ class EventSubscriptionService implements BotEventSubscriptionService {
     isForegroundSession: (sessionId) => getCurrentSession()?.id === sessionId,
   };
   private readonly runtime: SessionRuntimeState;
+  private routeEvent: EventCallback;
 
   constructor(private readonly deps: EventSubscriptionServiceDeps) {
     this.runtime = new SessionRuntimeState({
       policy: this.policy,
       getReplyKeyboard: () => getReplyKeyboard(deps),
+      isMinimalWorkBlocked: (sessionId) => {
+        const kind = deps.interactionManager.getSnapshot()?.kind;
+        return (
+          kind === "question" ||
+          kind === "permission" ||
+          (deps.manualCompaction?.isActive(sessionId) ?? false)
+        );
+      },
+    });
+    if (deps.manualCompaction) {
+      registerManualCompactionPresentation(deps.manualCompaction, deps.interactionManager, this.policy, this.runtime.delivery);
+    }
+    this.routeEvent = this.createRouter();
+    const deliverNotice = createBackgroundNoticeDelivery(this.policy, this.runtime.delivery);
+    deps.backgroundSessionTracker.setOnNotification(async (notification, isCurrent) => {
+      if (notification.wasForeground) {
+        // An in-flight send can still land after a switch. Its read mark decides whether
+        // there is anything left to announce.
+        await this.runtime.getCompletionTask(notification.sessionId)?.catch(() => {});
+      }
+      await deliverNotice(notification, isCurrent);
     });
     setPromptResponseModeClearerForReconciliation(clearPromptResponseMode);
   }
@@ -110,6 +144,7 @@ class EventSubscriptionService implements BotEventSubscriptionService {
 
   clearRuntimeState = (reason: string): void => {
     this.deps.backgroundSessionTracker.clear();
+    this.routeEvent = this.createRouter();
     this.runtime.reset(reason);
     this.deps.assistantRunState.clearAll(reason);
   };
@@ -127,6 +162,14 @@ class EventSubscriptionService implements BotEventSubscriptionService {
     this.runtime.countBackgroundCommands(sessionId) +
     this.deps.summaryAggregator.countFollowedBackgroundSubagents();
 
+  captureMinimalProgressEnd = (sessionId: string) =>
+    this.runtime.minimalProgress.captureEnd(sessionId);
+
+  onAgentPromptShown = (sessionId: string): void => {
+    const root = this.deps.summaryAggregator.getRootSessionId(sessionId);
+    if (this.policy.isForegroundSession(root)) this.runtime.minimalProgress.promptShown(root);
+  };
+
   interruptSubagents = (reason: string): void => {
     logger.debug(`[Bot] Interrupting running subagent cards: reason=${reason}`);
     this.deps.summaryAggregator.interruptSubagents();
@@ -139,26 +182,17 @@ class EventSubscriptionService implements BotEventSubscriptionService {
     this.setTelegramContext(null, null);
   }
 
-  ensureEventSubscription = async (directory: string): Promise<void> => {
-    if (!directory) {
-      logger.error("No directory found for event subscription");
-      return;
-    }
-
+  ensureEventSubscription = async (directory?: string): Promise<void> => {
     const { deps, runtime, policy } = this;
 
     deps.summaryAggregator.setTypingIndicatorEnabled(true);
-    deps.backgroundSessionTracker.setDirectory(directory);
-    deps.backgroundSessionTracker.setOnNotification(
-      createBackgroundNoticeDelivery(policy, runtime.delivery),
-    );
 
     if (!config.bot.trackBackgroundSessions) {
       deps.backgroundSessionTracker.clear();
     }
 
-    deps.summaryAggregator.setOnCleared(() => {
-      runtime.clearAllOutput("summary_aggregator_clear");
+    deps.summaryAggregator.setOnCleared((previousSessionId) => {
+      runtime.clearAllOutput("summary_aggregator_clear", previousSessionId);
     });
 
     const handlerDeps = { ...deps, runtime, policy };
@@ -166,22 +200,31 @@ class EventSubscriptionService implements BotEventSubscriptionService {
     registerToolActivityHandlers(handlerDeps);
     registerInteractionHandlers(handlerDeps);
     registerSessionLifecycleHandlers(handlerDeps);
-    registerDashboardHandlers(handlerDeps);
+    registerDashboardHandlers(handlerDeps, (sessionId) => {
+      const session = getCurrentSession();
+      if (session?.id === sessionId) this.reconcileTitle(session);
+    });
     registerGoalHandlers(handlerDeps);
 
-    logger.info(`[Bot] Subscribing to OpenCode events for project: ${directory}`);
     subscribeToEvents(
       directory,
-      createEventRouter({
-        directory,
-        deps,
-        isForegroundSession: policy.isForegroundSession,
-      }),
+      (envelope) => this.routeEvent(envelope),
       (info) => this.restoreAfterReconnect(info),
     ).catch((err) => {
       logger.error("Failed to subscribe to events:", err);
     });
   };
+
+  private createRouter(): EventCallback {
+    const route = createEventRouter({
+      deps: { ...this.deps, captureMinimalProgressEnd: this.captureMinimalProgressEnd },
+      isForegroundSession: this.policy.isForegroundSession,
+      isCurrent: () => this.routeEvent === route,
+      onLiveToolActivity: (sessionId, callId) => this.runtime.noteMinimalWork(sessionId, { callId }),
+      onSelectedTitleChanged: (previous, title) => this.publishTitle(previous, title),
+    });
+    return route;
+  }
 
   /**
    * Ends the followed session's run in the chat the way `/abort` does, for a V2 server that
@@ -204,7 +247,18 @@ class EventSubscriptionService implements BotEventSubscriptionService {
         ? closeQuestionNotAnswered(destination.api, destination.chatId, deps)
         : Promise.resolve();
 
-    // The server took every session's background commands with it.
+    const sessionId = getCurrentSession()?.id;
+    const taskProgress = sessionId
+      ? runtime.compactProgressStreamer.endBackgroundTasks(
+          sessionId,
+          (callId, isTask) =>
+            countToolCall(
+              runtime.getRunningToolInfo(sessionId, callId) ?? { tool: isTask ? "task" : "bash" },
+            ),
+          getDeleteCompactProgressOnFinish(),
+        )
+      : undefined;
+    // The server took every session's background operations with it.
     this.stopBackgroundCommands(reason);
     const { summaryAggregator } = deps;
     summaryAggregator.forgetLiveTurn();
@@ -215,9 +269,15 @@ class EventSubscriptionService implements BotEventSubscriptionService {
       // the server resumes gets a new card.
       summaryAggregator.interruptSubagents(true);
 
-      const sessionId = getCurrentSession()?.id;
+      if (sessionId) runtime.minimalProgress.clear(sessionId);
       const runningTools = sessionId ? runtime.getRunningToolInfos(sessionId) : [];
-      if (sessionId && (deps.assistantRunState.hasRun(sessionId) || runningTools.length > 0)) {
+      if (
+        sessionId &&
+        (deps.assistantRunState.hasRun(sessionId) ||
+          runningTools.length > 0 ||
+          taskProgress?.hadOpenTask ||
+          runtime.hasOffAssistantResponse(sessionId))
+      ) {
         logger.info(
           `[Bot] Ending the run lost with the OpenCode server: session=${sessionId}, runningTools=${runningTools.length}, reason=${reason}`,
         );
@@ -234,6 +294,7 @@ class EventSubscriptionService implements BotEventSubscriptionService {
 
       await Promise.all([
         pollClosed,
+        taskProgress?.parkedClosed,
         summaryAggregator.drainOutbound(0, holdGeneration),
         summaryAggregator.whenOutboundIdle(),
       ]);
@@ -247,12 +308,16 @@ class EventSubscriptionService implements BotEventSubscriptionService {
 
   private restoreAfterReconnect({ serverRestarted }: ReconnectInfo): void {
     if (serverRestarted === true) {
+      this.deps.backgroundSessionTracker.clear();
+      this.routeEvent = this.createRouter();
+      this.deps.manualCompaction?.serverInterrupted();
       // The restarted server lost the run and resumes it as a new turn: the old one ends
       // here before any event of the new connection is handled.
       this.endRunLostWithServer("opencode_restarted").catch((error) => {
         logger.warn("[Bot] Failed to end the run lost with the OpenCode server:", error);
       });
     } else {
+      this.deps.manualCompaction?.reconcile();
       // The new stream no longer knows the background operations the old one announced,
       // so their end would never arrive.
       this.stopBackgroundOperations("event_stream_reconnect");
@@ -263,6 +328,7 @@ class EventSubscriptionService implements BotEventSubscriptionService {
     // A pickup or cancel of a waiting message in the gap was missed with the other events.
     const session = getCurrentSession();
     if (session) {
+      this.reconcileTitle(session);
       logger.debug(`[Bot] Reconciling the session inbox after reconnect: session=${session.id}`);
       reconcileInboxPrompts(session.id).catch((error) => {
         logger.warn("[Bot] Failed to reconcile the session inbox after reconnect:", error);
@@ -277,12 +343,38 @@ class EventSubscriptionService implements BotEventSubscriptionService {
       return;
     }
 
+    if (serverRestarted === true) {
+      safeBackgroundTask({
+        taskName: "bot.opencodeConnectionRestored",
+        task: () => updateOpenCodeConnectionNotice(chatId, this.deps),
+      });
+    }
+
     restorePendingInteractionsAfterReconnect(
       { ...this.deps, bot, chatId },
       serverRestarted === true,
     ).catch((error) => {
       logger.warn("[Bot] Failed to restore pending requests after event stream reconnect:", error);
     });
+  }
+
+  private reconcileTitle(session: SessionInfo): void {
+    safeBackgroundTask({
+      taskName: "dashboard.reconcileTitle",
+      task: () => reconcileSelectedSessionTitle(session),
+      onSuccess: (previous) => {
+        const selected = getCurrentSession();
+        if (previous && selected?.id === previous.id) this.publishTitle(previous, selected.title);
+      },
+    });
+  }
+
+  private publishTitle(previous: SessionInfo, title: string): void {
+    if (this.deps.renameManager.isSubmittingTitle(previous.id, title)) return;
+    const destination = this.getChatDestination();
+    if (!destination || getDashboardButtonLabel(previous.title) === getDashboardButtonLabel()) return;
+    this.deps.keyboardManager.initialize(destination.api, destination.chatId);
+    this.deps.keyboardManager.scheduleDashboardTitleUpdate(destination.chatId);
   }
 
   private getChatDestination(): TelegramDestination | null {

@@ -4,6 +4,7 @@ import type { ProjectInfo } from "../types/project.js";
 import type { SessionDirectoryCacheInfo, SessionInfo } from "../types/session.js";
 import { cloneScheduledTask, type ScheduledTask } from "../types/scheduled-task.js";
 import type {
+  OutputMode,
   PromptQueueMode,
   ResponseStreamingMode,
   ScheduledTaskSessionIgnoreInfo,
@@ -157,19 +158,29 @@ export function flushSettings(): Promise<void> {
 }
 
 let currentSettings: Settings = {};
+let onSelectionChange: (() => void) | undefined;
+
+export function setSelectionChangeListener(listener?: () => void): void {
+  onSelectionChange = listener;
+}
 
 export function getCurrentProject(): ProjectInfo | undefined {
   return currentSettings.currentProject;
 }
 
 export function setCurrentProject(projectInfo: ProjectInfo): void {
+  const previous = currentSettings.currentProject;
   currentSettings.currentProject = projectInfo;
   void writeSettingsFile(currentSettings);
+  if (previous?.id !== projectInfo.id || previous.worktree !== projectInfo.worktree) {
+    onSelectionChange?.();
+  }
 }
 
 export function clearProject(): void {
   currentSettings.currentProject = undefined;
   void writeSettingsFile(currentSettings);
+  onSelectionChange?.();
 }
 
 export function getCurrentSession(): SessionInfo | undefined {
@@ -177,13 +188,19 @@ export function getCurrentSession(): SessionInfo | undefined {
 }
 
 export function setCurrentSession(sessionInfo: SessionInfo): void {
+  const previous = currentSettings.currentSession;
   currentSettings.currentSession = sessionInfo;
   void writeSettingsFile(currentSettings);
+  if (previous?.id !== sessionInfo.id || previous.directory !== sessionInfo.directory) {
+    onSelectionChange?.();
+  }
 }
 
 export function clearSession(): void {
+  const previous = currentSettings.currentSession;
   currentSettings.currentSession = undefined;
   void writeSettingsFile(currentSettings);
+  if (previous) onSelectionChange?.();
 }
 
 export type TtsMode = "off" | "all" | "auto";
@@ -197,12 +214,23 @@ export function setTtsMode(mode: TtsMode): void {
   void writeSettingsFile(currentSettings);
 }
 
-export function getCompactOutputMode(): boolean {
-  return currentSettings.compactOutputMode ?? false;
+function isOutputMode(value: unknown): value is OutputMode {
+  return value === "full" || value === "compact" || value === "minimal";
 }
 
-export function setCompactOutputMode(enabled: boolean): void {
-  currentSettings.compactOutputMode = enabled;
+function resolveOutputMode(mode: unknown, legacy: unknown): OutputMode | undefined {
+  if (isOutputMode(mode)) return mode;
+  if (typeof legacy === "boolean") return legacy ? "compact" : "full";
+  return undefined;
+}
+
+export function getOutputMode(): OutputMode {
+  return resolveOutputMode(currentSettings.outputMode, currentSettings.compactOutputMode) ?? "full";
+}
+
+export function setOutputMode(mode: OutputMode): void {
+  currentSettings.outputMode = mode;
+  delete currentSettings.compactOutputMode;
   void writeSettingsFile(currentSettings);
 }
 
@@ -233,15 +261,6 @@ export function setShowAssistantRunFooter(enabled: boolean): void {
   void writeSettingsFile(currentSettings);
 }
 
-export function getPinnedDashboardEnabled(): boolean {
-  return currentSettings.pinnedDashboardEnabled ?? true;
-}
-
-export function setPinnedDashboardEnabled(enabled: boolean): void {
-  currentSettings.pinnedDashboardEnabled = enabled;
-  void writeSettingsFile(currentSettings);
-}
-
 export function getShowBackgroundSessionNotifications(): boolean {
   return currentSettings.showBackgroundSessionNotifications ?? true;
 }
@@ -251,10 +270,11 @@ export function setShowBackgroundSessionNotifications(enabled: boolean): void {
   void writeSettingsFile(currentSettings);
 }
 
-export type { PromptQueueMode, ResponseStreamingMode };
+export type { OutputMode, PromptQueueMode, ResponseStreamingMode };
 
 export function getResponseStreamingMode(): ResponseStreamingMode {
-  return currentSettings.responseStreamingMode === "draft" ? "draft" : "edit";
+  const mode = currentSettings.responseStreamingMode;
+  return mode === "draft" || mode === "off" ? mode : "edit";
 }
 
 export function setResponseStreamingMode(mode: ResponseStreamingMode): void {
@@ -318,20 +338,6 @@ export function setCurrentModel(modelInfo: ModelInfo): void {
 
 export function clearCurrentModel(): void {
   currentSettings.currentModel = undefined;
-  void writeSettingsFile(currentSettings);
-}
-
-export function getPinnedMessageId(): number | undefined {
-  return currentSettings.pinnedMessageId;
-}
-
-export function setPinnedMessageId(messageId: number): void {
-  currentSettings.pinnedMessageId = messageId;
-  void writeSettingsFile(currentSettings);
-}
-
-export function clearPinnedMessageId(): void {
-  currentSettings.pinnedMessageId = undefined;
   void writeSettingsFile(currentSettings);
 }
 
@@ -405,15 +411,17 @@ export function setSessionReplyReadState(state: SessionReplyReadState): Promise<
 
 export function __resetSettingsForTests(): void {
   currentSettings = {};
+  onSelectionChange = undefined;
   skipNextBackupRotation = false;
 }
 
 const VALID_TTS_MODES: readonly TtsMode[] = ["off", "all", "auto"];
-const VALID_STREAMING_MODES: readonly ResponseStreamingMode[] = ["edit", "draft"];
+const VALID_STREAMING_MODES: readonly ResponseStreamingMode[] = ["edit", "draft", "off"];
 
 function applyInitialSettingsPreset(preset: Record<string, unknown>): void {
   const knownKeys = new Set([
     "ttsMode",
+    "outputMode",
     "compactOutputMode",
     "deleteCompactProgressOnFinish",
     "showThinkingContent",
@@ -440,6 +448,12 @@ function applyInitialSettingsPreset(preset: Record<string, unknown>): void {
       if (currentSettings.ttsMode === undefined) {
         currentSettings.ttsMode = value as TtsMode;
       }
+    } else if (key === "outputMode") {
+      if (!isOutputMode(value)) {
+        throw new Error(
+          'INITIAL_SETTINGS_PRESET: invalid value for "outputMode"; expected one of full, compact, minimal.',
+        );
+      }
     } else if (key === "responseStreamingMode") {
       if (
         typeof value !== "string" ||
@@ -453,15 +467,10 @@ function applyInitialSettingsPreset(preset: Record<string, unknown>): void {
         currentSettings.responseStreamingMode = value as ResponseStreamingMode;
       }
     } else {
-      // Boolean settings: compactOutputMode, deleteCompactProgressOnFinish, showThinkingContent, showAssistantRunFooter, pinnedDashboardEnabled, showBackgroundSessionNotifications, sendDiffFileAttachments, promptQueueEnabled
       if (typeof value !== "boolean") {
         throw new Error(`INITIAL_SETTINGS_PRESET: "${key}" must be a boolean.`);
       }
       switch (key) {
-        case "compactOutputMode":
-          if (currentSettings.compactOutputMode === undefined)
-            currentSettings.compactOutputMode = value;
-          break;
         case "deleteCompactProgressOnFinish":
           if (currentSettings.deleteCompactProgressOnFinish === undefined)
             currentSettings.deleteCompactProgressOnFinish = value;
@@ -475,8 +484,7 @@ function applyInitialSettingsPreset(preset: Record<string, unknown>): void {
             currentSettings.showAssistantRunFooter = value;
           break;
         case "pinnedDashboardEnabled":
-          if (currentSettings.pinnedDashboardEnabled === undefined)
-            currentSettings.pinnedDashboardEnabled = value;
+          // Accept the documented legacy preset without applying it.
           break;
         case "showBackgroundSessionNotifications":
           if (currentSettings.showBackgroundSessionNotifications === undefined)
@@ -492,6 +500,9 @@ function applyInitialSettingsPreset(preset: Record<string, unknown>): void {
           break;
       }
     }
+  }
+  if (resolveOutputMode(currentSettings.outputMode, currentSettings.compactOutputMode) === undefined) {
+    currentSettings.outputMode = resolveOutputMode(preset.outputMode, preset.compactOutputMode);
   }
 }
 

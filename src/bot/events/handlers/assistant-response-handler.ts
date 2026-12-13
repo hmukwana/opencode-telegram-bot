@@ -36,6 +36,8 @@ import { config } from "../../../config.js";
 import {
   getReplyKeyboard,
   isCompactProgressMode,
+  isFullProgressMode,
+  isMinimalProgressMode,
   type EventHandlerBase,
   type EventHandlerDeps,
 } from "./handler-context.js";
@@ -48,7 +50,6 @@ type AssistantResponseDeps = EventHandlerDeps<
   | "externalUserInputSuppressionManager"
   | "foregroundSessionState"
   | "keyboardManager"
-  | "pinnedMessageManager"
   | "scheduledTaskRuntime"
   | "summaryAggregator"
 >;
@@ -186,15 +187,21 @@ export function keepAssistantDraftsBeforePrompt(
           messageId,
           prepared.documents,
         );
+        const beforeReply = () => runtime.minimalProgress.beforeReply(sessionId, messageId);
         await finalizeAssistantResponse({
           sessionId,
           messageId,
           messageText: prepared.text,
           strictFinalPayload: prepared.documents.length > 0,
+          beforeReply,
           afterTextAccepted: () =>
-            deliverAssistantDocuments(prepared, destination.api, destination.chatId, {
-              disable_notification: true,
-            }),
+            deliverAssistantDocuments(
+              prepared,
+              destination.api,
+              destination.chatId,
+              { disable_notification: true },
+              beforeReply,
+            ),
           responseStreamer: {
             complete: (completeSessionId, completeMessageId, payload, options) =>
               runtime.completeAssistantDraftEarly(
@@ -206,12 +213,14 @@ export function keepAssistantDraftsBeforePrompt(
           },
           // The prompt flushes tool output itself before showing up.
           flushPendingServiceMessages: async () => {},
-          prepareStreamingPayload: prepareAssistantFinalStreamingPayload,
+          prepareStreamingPayload: (partText, images) =>
+            prepareAssistantFinalStreamingPayload(partText, prepared.markdown, images),
           renderFinalParts: (partText) =>
             renderAssistantFinalPartsSafe(
               partText,
               getCurrentSession()?.id === sessionId ? getCurrentSession()?.directory : undefined,
               () => policy.isForegroundSession(sessionId),
+              prepared.markdown,
             ),
           getReplyKeyboard: () => getReplyKeyboard(deps),
           sendRenderedPart: async (part, options) => {
@@ -310,7 +319,7 @@ function beginEditReply(runtime: SessionRuntimeState, sessionId: string, message
   runtime.markReplyBegun(sessionId, messageId);
   if (isCompactProgressMode()) {
     runtime.markCompactCloseDue(sessionId, messageId);
-  } else {
+  } else if (isFullProgressMode()) {
     runtime.startReplyCut(sessionId);
   }
 }
@@ -349,6 +358,14 @@ export function closeCompactCardBeforeNextActivity(
 export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): void {
   const { runtime, policy, summaryAggregator } = deps;
 
+  summaryAggregator.setOnAssistantReplyState((sessionId, messageId, state) => {
+    if (state === "no_reply") {
+      runtime.forgetUnstreamedAssistantMode(sessionId, messageId);
+    } else if (policy.isForegroundSession(sessionId)) {
+      runtime.captureAssistantStreamMode(sessionId, messageId);
+    }
+  });
+
   summaryAggregator.setOnPartial((sessionId, messageId, messageText) => {
     if (!policy.getDestination(sessionId) || !policy.isForegroundSession(sessionId)) {
       return;
@@ -357,11 +374,17 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
     if (isCompactProgressMode() && !runtime.runningToolTracker.newestCallId(sessionId)) {
       runtime.compactProgressStreamer.updateResponding(sessionId);
     }
+    runtime.noteMinimalWork(sessionId, { messageId });
+    runtime.trackMinimalReply(sessionId, messageId);
+
+    runtime.captureAssistantStreamMode(sessionId, messageId);
+    const mode = runtime.getAssistantStreamMode(sessionId, messageId);
+    if (mode === "off") return;
 
     runtime.recordAssistantText(sessionId, messageId, messageText);
     if (
       config.bot.messageFormatMode === "markdown" &&
-      runtime.getAssistantStreamMode(sessionId, messageId) === "edit" &&
+      mode === "edit" &&
       collectAssistantFileLinks(messageText).length > 0
     ) {
       beginEditReply(runtime, sessionId, messageId);
@@ -395,7 +418,48 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
     deps.assistantRunState.sealRun(sessionId);
   });
 
+  summaryAggregator.setOnReplyCompleted((sessionId, messageId, text, { completedAt, failed }) => {
+    if (
+      failed ||
+      completedAt === undefined ||
+      !policy.isForegroundSession(sessionId) ||
+      runtime.getAssistantStreamMode(sessionId, messageId) !== "edit"
+    ) {
+      return;
+    }
+
+    if (
+      config.bot.messageFormatMode === "markdown" &&
+      (hasMarkdownImages(text) || collectAssistantFileLinks(text).length > 0)
+    ) {
+      return;
+    }
+
+    const payload = prepareAssistantStreamingPayload(text);
+    if (!payload) return;
+    // Capture the stream before a selection change clears it. The finalization queue is
+    // also what a background notice waits on before deciding whether the reply was shown.
+    const delivered = runtime.assistantEditStreamer.wasPayloadDelivered(
+      sessionId,
+      messageId,
+      payload,
+    );
+    void runtime.enqueueCompletionTask(sessionId, async () => {
+      if (await delivered) markSessionReplyRead(sessionId, completedAt);
+    });
+  });
+
   summaryAggregator.setOnComplete((sessionId, messageId, messageText, completionInfo) => {
+    runtime.trackMinimalReply(sessionId, messageId);
+    const assistantResponseMode = runtime.getAssistantStreamMode(sessionId, messageId);
+    if (assistantResponseMode === "off" && completionInfo.failed) {
+      runtime.minimalProgress.completeReply(sessionId, messageId);
+      runtime.clearAssistantResponse(sessionId, messageId, "assistant_message_failed");
+      return;
+    }
+    runtime.minimalProgress.beginReplyCompletion(sessionId, messageId);
+    const endMinimal = runtime.minimalProgress.captureEnd(sessionId);
+
     // Its card closed when the next activity came: the open card is below this reply.
     const compactCardClosed = runtime.takeCompactClosedForReply(sessionId, messageId);
     if (
@@ -419,6 +483,7 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
         runtime.clearThinking(sessionId, messageId, reason);
         runtime.toolCallStreamer.clearSession(sessionId, reason);
         runtime.compactProgressStreamer.clearSession(sessionId, reason);
+        void endMinimal?.();
         runtime.clearToolTracking(sessionId, reason);
         deps.assistantRunState.clearRun(sessionId, reason);
         deps.foregroundSessionState.markIdle(sessionId);
@@ -451,8 +516,6 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
         });
 
         await completeThinkingStream(deps, sessionId, messageId);
-
-        const assistantResponseMode = runtime.getAssistantStreamMode(sessionId, messageId);
 
         // Tool output that started after this reply's text waits below it.
         if (
@@ -490,31 +553,41 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
           messageId,
           prepared.documents,
         );
+        const beforeReply = () => runtime.minimalProgress.beforeReply(sessionId, messageId);
         await finalizeAssistantResponse({
           sessionId,
           messageId,
           // Text sent early, above a question or permission prompt, is not sent again.
           messageText: prepared.text,
           strictFinalPayload: hasDocumentLinks,
+          beforeReply,
           afterTextAccepted: async () => {
             try {
-              await deliverAssistantDocuments(prepared, destination.api, destination.chatId, {
-                disable_notification: true,
-              });
+              await deliverAssistantDocuments(
+                prepared,
+                destination.api,
+                destination.chatId,
+                { disable_notification: true },
+                beforeReply,
+              );
             } finally {
               runtime.releaseReplyDocuments(sessionId, messageId);
             }
             if (hasDocumentLinks) await runtime.todoSnapshots.flush(sessionId);
           },
-          responseStreamer: {
-            complete: (completeSessionId, completeMessageId, payload, options) =>
-              runtime.completeAssistantResponse(
-                completeSessionId,
-                completeMessageId,
-                payload,
-                options,
-              ),
-          },
+          responseStreamer:
+            assistantResponseMode === "off"
+              ? undefined
+              : {
+                  complete: (completeSessionId, completeMessageId, payload, options) =>
+                    runtime.completeAssistantResponse(
+                      completeSessionId,
+                      completeMessageId,
+                      payload,
+                      options,
+                      assistantResponseMode,
+                    ),
+                },
           flushPendingServiceMessages: () => {
             runtime.clearToolTracking(sessionId, "assistant_message_completed", true);
 
@@ -523,15 +596,17 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
               runtime.toolCallStreamer.breakSession(sessionId, "assistant_message_completed"),
             ]).then(() => undefined);
           },
-          prepareStreamingPayload: prepareAssistantFinalStreamingPayload,
+          prepareStreamingPayload: (text, images) =>
+            prepareAssistantFinalStreamingPayload(text, prepared.markdown, images),
           renderFinalParts: (text) =>
             renderAssistantFinalPartsSafe(
               text,
               getCurrentSession()?.id === sessionId ? getCurrentSession()?.directory : undefined,
               () => policy.isForegroundSession(sessionId),
+              prepared.markdown,
             ),
           getReplyKeyboard: () => getReplyKeyboard(deps),
-          notifyFirstFinalPart: assistantResponseMode === "draft" && !getShowAssistantRunFooter(),
+          notifyFirstFinalPart: assistantResponseMode !== "edit" && !getShowAssistantRunFooter(),
           sendRenderedPart: async (part, options) => {
             await runtime.delivery.sendRenderedPart(
               destination,
@@ -540,6 +615,7 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
             );
           },
         });
+        runtime.finishMinimalReply(sessionId, messageId);
 
         if (closesCompactCard) {
           await runtime.compactProgressStreamer.finalize(
@@ -573,16 +649,24 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
       } finally {
         runtime.releaseReplyDocuments(sessionId, messageId);
         runtime.clearAssistantDocuments(sessionId, messageId);
+        if (assistantResponseMode === "off") {
+          runtime.forgetUnstreamedAssistantMode(sessionId, messageId);
+        }
         await deps.scheduledTaskRuntime.flushDeferredDeliveries();
       }
     });
   });
 
   summaryAggregator.setOnExternalUserInput(async (sessionId, messageId, messageText) => {
+    const endMinimal = promptQueue.findByInboxId(messageId)?.inbox?.delivery === "queue"
+      ? runtime.minimalProgress.captureEnd(sessionId)
+      : undefined;
     void runtime.enqueueCompletionTask(sessionId, async () => {
       // A V2 user message carries the inbox id it waited under.
       const mirrored = promptQueue.findByInboxId(messageId);
       if (mirrored) {
+        const minimalClosed = endMinimal?.();
+        if (minimalClosed) await minimalClosed;
         promptQueue.removeById(mirrored.id);
         await pickUpInboxPrompt(deps, sessionId, mirrored);
         return;
@@ -617,6 +701,10 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
     if (!policy.getDestination(update.sessionId) || !policy.isForegroundSession(update.sessionId)) {
       return;
     }
+    if (isMinimalProgressMode()) {
+      runtime.noteMinimalWork(update.sessionId, { messageId: update.messageId });
+      return;
+    }
     await runtime.waitForReplyDocuments(update.sessionId, update.messageId);
     if (!policy.isForegroundSession(update.sessionId)) return;
 
@@ -633,9 +721,6 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
         runtime.compactProgressStreamer.updateThinking(update.sessionId);
       }
 
-      if (update.isFirstUpdate && deps.pinnedMessageManager.isInitialized()) {
-        await deps.pinnedMessageManager.refresh();
-      }
       return;
     }
 
@@ -665,9 +750,6 @@ export function registerAssistantResponseHandlers(deps: AssistantResponseDeps): 
       deliverThinkingMessage(update.sessionId, runtime.toolMessageBatcher);
     }
 
-    if (update.isFirstUpdate && deps.pinnedMessageManager.isInitialized()) {
-      await deps.pinnedMessageManager.refresh();
-    }
   });
 
   summaryAggregator.setOnThinkingFinished((sessionId, messageId) => {

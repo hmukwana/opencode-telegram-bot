@@ -33,6 +33,7 @@ vi.mock("../../../src/app/services/session-service.js", () => ({
 }));
 
 vi.mock("../../../src/opencode/client.js", () => ({
+  opencodeServerVersion: "v1",
   opencodeClient: {
     session: {
       abort: mocked.abortMock,
@@ -126,6 +127,26 @@ describe("bot/commands/abort", () => {
     );
   });
 
+  it("uses a separate compaction reply and leaves its lock alone when cancellation is unverified", async () => {
+    const session = { id: "session-1", title: "Session", directory: "D:/repo" };
+    mocked.currentSession = session;
+    const attempt = container.manualCompaction.reserve(session);
+    const cancel = vi.spyOn(container.manualCompaction, "cancel").mockResolvedValue(false);
+    const reply = vi.fn().mockResolvedValue({ message_id: 10 });
+    const editMessageText = vi.fn().mockResolvedValue(undefined);
+
+    await abortCommand({ chat: { id: 1 }, reply, api: { editMessageText } } as never, createDeps());
+
+    expect(reply).toHaveBeenCalledWith(t("context.cancel_pending"));
+    await vi.waitFor(() =>
+      expect(editMessageText).toHaveBeenCalledWith(1, 10, t("context.cancel_unconfirmed")),
+    );
+    expect(cancel).toHaveBeenCalledWith(attempt);
+    expect(container.manualCompaction.isActive(session.id)).toBe(true);
+    expect(mocked.abortMock).not.toHaveBeenCalled();
+    expect(mocked.withdrawHandedOverPromptsMock).toHaveBeenCalledWith(session.id, "abort_command");
+  });
+
   it("leaves handed-over messages alone in the abort /start shares", async () => {
     mocked.currentSession = { id: "session-1", title: "Session", directory: "D:/repo" };
     mocked.abortMock.mockResolvedValue({ data: true, error: null });
@@ -164,6 +185,22 @@ describe("bot/commands/abort", () => {
     expect(container.renameManager.isWaitingForName()).toBe(false);
     expect(container.interactionManager.getSnapshot()).toBeNull();
     expect(container.interactionManager.getWaitingKind()).toBeNull();
+    expect(mocked.abortMock).not.toHaveBeenCalled();
+  });
+
+  it("ends an abandoned project search without an attached session", async () => {
+    container.interactionManager.start({
+      kind: "custom",
+      expectedInput: "text",
+      allowedCommands: [],
+      metadata: { flow: "project-search", stage: "input" },
+    });
+    const reply = vi.fn().mockResolvedValue(undefined);
+
+    await abortCommand({ reply } as never, createDeps());
+
+    expect(container.interactionManager.getSnapshot()).toBeNull();
+    expect(reply).toHaveBeenCalledWith(t("stop.no_active_session"));
     expect(mocked.abortMock).not.toHaveBeenCalled();
   });
 
@@ -549,13 +586,19 @@ describe("bot/commands/abort", () => {
     expectAbortStateReleased("abort_confirmed");
   });
 
-  it("releases local busy state when abort request returns an API error", async () => {
+  it("releases local busy state and closes search results on an abort API error", async () => {
     mocked.currentSession = {
       id: "session-1",
       title: "Session",
       directory: "D:/repo",
     };
     markSessionBusy();
+    container.interactionManager.start({
+      kind: "custom",
+      expectedInput: "callback",
+      allowedCommands: [],
+      metadata: { flow: "project-search", stage: "results" },
+    });
 
     mocked.abortMock.mockResolvedValue({ data: null, error: new Error("abort failed") });
 
@@ -571,6 +614,7 @@ describe("bot/commands/abort", () => {
     await abortCommand(ctx as never, createDeps());
 
     expect(editMessageTextMock).toHaveBeenCalledWith(777, 88, t("stop.warn_unconfirmed"));
+    expect(container.interactionManager.getSnapshot()).toBeNull();
     expectAbortStateReleased("abort_unconfirmed");
   });
 

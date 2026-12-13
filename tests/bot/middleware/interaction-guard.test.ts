@@ -90,6 +90,74 @@ describe("interactionGuardMiddleware", () => {
     expect(ctx.reply).not.toHaveBeenCalled();
   });
 
+  it("lets a stale dashboard press pass work and manual compaction without queueing it", async () => {
+    const session = { id: "manual", title: "Current", directory: "/project" };
+    vi.spyOn(settingsStore, "getCurrentSession").mockReturnValue(session);
+    deps.foregroundSessionState.markBusy(session.id, session.directory);
+    mocked.getPromptQueueMode.mockReturnValue("queue");
+    const next = vi.fn();
+    await interactionGuardMiddleware(createTextContext("📋 [Old project] Old Agent"), next, deps);
+    expect(deps.manualCompaction.reserve(session)).toBeDefined();
+    await interactionGuardMiddleware(createTextContext("📋 [Old project] Old Agent"), next, deps);
+
+    expect(next).toHaveBeenCalledTimes(2);
+    expect(promptQueue.size()).toBe(0);
+    expect(mocked.reconcileForegroundBusyStateMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses open but lets Close through while a question is awaiting typed input", async () => {
+    startInteractionForTest(deps.interactionManager, { kind: "question", expectedInput: "text" });
+    const state = deps.interactionManager.getSnapshot();
+    const ctx = createTextContext("📋 [Project] Session");
+    const next = vi.fn();
+    await interactionGuardMiddleware(ctx, next, deps);
+    expect(ctx.reply).toHaveBeenCalledWith(t("question.blocked.expected_answer"));
+    expect(next).not.toHaveBeenCalled();
+
+    await interactionGuardMiddleware(createCallbackContext("dashboard:close"), next, deps);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(deps.interactionManager.getSnapshot()).toEqual(state);
+  });
+
+  it("blocks new text, media and catalog runs before the normal busy or queue logic", async () => {
+    const session = { id: "manual", title: "Manual", directory: "/project" };
+    vi.spyOn(settingsStore, "getCurrentSession").mockReturnValue(session);
+    mocked.getPromptQueueMode.mockReturnValue("on");
+    promptQueue.add(createIncomingPrompt("Accepted earlier"));
+    expect(deps.manualCompaction.reserve(session)).toBeDefined();
+
+    const next = vi.fn();
+    for (const ctx of [
+      createTextContext("New prompt"),
+      createVoiceContext(),
+      createTextContext("/commands"),
+      createTextContext("/skills"),
+      createTextContext("/reload"),
+    ]) {
+      await interactionGuardMiddleware(ctx, next, deps);
+      expect(ctx.reply).toHaveBeenCalledWith(t("context.blocked"));
+    }
+    const callback = createCallbackContext("background-session:c:other");
+    await interactionGuardMiddleware(callback, next, deps);
+    expect(callback.answerCallbackQuery).toHaveBeenCalledWith({ text: t("context.blocked") });
+    expect(next).not.toHaveBeenCalled();
+    expect(promptQueue.size()).toBe(1);
+    expect(mocked.reconcileForegroundBusyStateMock).not.toHaveBeenCalled();
+  });
+
+  it("allows the five utility commands and does not lock another selected session", async () => {
+    const session = { id: "manual", title: "Manual", directory: "/project" };
+    const selection = vi.spyOn(settingsStore, "getCurrentSession").mockReturnValue(session);
+    deps.manualCompaction.reserve(session);
+    const next = vi.fn();
+    for (const command of ["/abort", "/detach", "/status", "/help", "/opencode_stop"]) {
+      await interactionGuardMiddleware(createTextContext(command), next, deps);
+    }
+    selection.mockReturnValue({ ...session, id: "other" });
+    await interactionGuardMiddleware(createTextContext("New prompt"), next, deps);
+    expect(next).toHaveBeenCalledTimes(6);
+  });
+
   describe.each(["commands", "skills"])("%s search", (catalog) => {
     function startSearch(stage: "input" | "results") {
       deps.interactionManager.start({
@@ -100,7 +168,7 @@ describe("interactionGuardMiddleware", () => {
       });
     }
 
-    it.each(["/help", "/status", "/abort", "/detach", "/opencode_stop", "/review"])(
+    it.each(["/help", "/status", "/detach", "/opencode_stop", "/review"])(
       "blocks %s as a command rather than treating it as an idle query",
       async (command) => {
         startSearch("input");
@@ -109,10 +177,23 @@ describe("interactionGuardMiddleware", () => {
         const next = vi.fn();
         await interactionGuardMiddleware(ctx, next, deps);
         expect(next).not.toHaveBeenCalled();
-        expect(ctx.reply).toHaveBeenCalled();
+        expect(ctx.reply).toHaveBeenCalledWith(t("interaction.blocked.command_not_allowed"));
         expect(deps.interactionManager.getSnapshot()).toEqual(before);
       },
     );
+
+    it.each(["input", "results"] as const)("passes /abort during idle %s", async (stage) => {
+      startSearch(stage);
+      const before = deps.interactionManager.getSnapshot();
+      const ctx = createTextContext("/abort");
+      const next = vi.fn();
+
+      await interactionGuardMiddleware(ctx, next, deps);
+
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(ctx.reply).not.toHaveBeenCalled();
+      expect(deps.interactionManager.getSnapshot()).toEqual(before);
+    });
 
     it("blocks results-stage text with the existing expected-callback hint", async () => {
       startSearch("results");

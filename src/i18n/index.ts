@@ -5,11 +5,13 @@ import { es } from "./es.js";
 import { fr } from "./fr.js";
 import { id } from "./id.js";
 import { it } from "./it.js";
+import { ja } from "./ja.js";
 import { ko } from "./ko.js";
 import { pt } from "./pt.js";
 import { ru } from "./ru.js";
 import { tr } from "./tr.js";
 import { zh } from "./zh.js";
+import { pl } from "./pl.js";
 
 interface LocaleDefinition {
   code: string;
@@ -62,6 +64,12 @@ const LOCALE_DEFINITIONS = [
     dictionary: it,
   },
   {
+    code: "ja",
+    label: "日本語",
+    dateLocale: "ja-JP",
+    dictionary: ja,
+  },
+  {
     code: "ko",
     label: "한국어",
     dateLocale: "ko-KR",
@@ -90,6 +98,12 @@ const LOCALE_DEFINITIONS = [
     label: "简体中文",
     dateLocale: "zh-CN",
     dictionary: zh,
+  },
+  {
+    code: "pl",
+    label: "Polski",
+    dateLocale: "pl-PL",
+    dictionary: pl,
   },
 ] as const satisfies readonly LocaleDefinition[];
 

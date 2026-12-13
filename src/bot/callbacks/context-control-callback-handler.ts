@@ -1,9 +1,10 @@
 import { Context } from "grammy";
 import { getStoredModel } from "../../app/services/model-selection-service.js";
-import { opencodeClient } from "../../opencode/client.js";
 import { fetchSessionTitle, getCurrentSession } from "../../app/services/session-service.js";
+import type { AppContainer } from "../../app/bootstrap/app-container.js";
 import { formatSessionTitle } from "../../app/formatters/session-title-formatter.js";
 import { logger } from "../../utils/logger.js";
+import { safeBackgroundTask } from "../../utils/safe-background-task.js";
 import { t } from "../../i18n/index.js";
 import { alert, failure } from "./feedback.js";
 import {
@@ -13,6 +14,7 @@ import {
   type InlineMenuDeps,
 } from "../menus/inline-menu.js";
 import { buildCompactConfirmationMenu } from "../menus/context-control-menu.js";
+import { compactionResultText } from "../events/handlers/manual-compaction-handler.js";
 
 export async function handleCompactDetails(ctx: Context, deps: InlineMenuDeps): Promise<boolean> {
   if (ctx.callbackQuery?.data !== "compact:details") {
@@ -54,7 +56,7 @@ export async function handleCompactDetails(ctx: Context, deps: InlineMenuDeps): 
  */
 export async function handleCompactConfirm(
   ctx: Context,
-  deps: InlineMenuDeps,
+  deps: InlineMenuDeps & Pick<AppContainer, "manualCompaction">,
 ): Promise<boolean> {
   const callbackQuery = ctx.callbackQuery;
 
@@ -84,46 +86,32 @@ export async function handleCompactConfirm(
       return true;
     }
 
-    // Answer callback query and delete menu immediately
-    await ctx.answerCallbackQuery({ text: t("context.callback_compacting") });
-    clearActiveInlineMenu("context_compact_confirmed", deps);
-    await ctx.deleteMessage().catch(() => {});
-
-    // Send progress message
-    const progressMessage = await ctx.reply(t("context.progress"));
-
-    // Show typing indicator
-    await ctx.api.sendChatAction(ctx.chat!.id, "typing");
-
-    const storedModel = getStoredModel();
-
-    logger.debug(
-      `[ContextHandler] Calling summarize with sessionID=${session.id}, directory=${session.directory}, model=${storedModel.providerID}/${storedModel.modelID}`,
-    );
-
-    // Call summarize API (AI compaction)
-    const { error } = await opencodeClient.session.summarize({
-      sessionID: session.id,
-      directory: session.directory,
-      providerID: storedModel.providerID,
-      modelID: storedModel.modelID,
-    });
-
-    if (error) {
-      logger.error("[ContextHandler] Compact failed:", error);
-      // Update progress message to show error
-      await ctx.api
-        .editMessageText(ctx.chat!.id, progressMessage.message_id, t("context.error"))
-        .catch(() => {});
+    const model = getStoredModel();
+    const attempt = deps.manualCompaction.reserve(session);
+    if (!attempt) {
+      clearActiveInlineMenu("context_compact_already_running", deps);
+      await ctx.answerCallbackQuery({ text: t("context.callback_compacting") }).catch(() => {});
+      await ctx.deleteMessage().catch(() => {});
       return true;
     }
 
-    logger.info(`[ContextHandler] Session compacted: ${session.id}`);
-    // Update progress message to show success
-    await ctx.api
-      .editMessageText(ctx.chat!.id, progressMessage.message_id, t("context.success"))
-      .catch(() => {});
+    clearActiveInlineMenu("context_compact_confirmed", deps);
+    await ctx.answerCallbackQuery({ text: t("context.callback_compacting") }).catch(() => {});
+    await ctx.deleteMessage().catch(() => {});
 
+    const chatId = ctx.chat!.id;
+    const api = ctx.api;
+    const progress = deps.manualCompaction.showProgress(attempt, async () => {
+      const message = await ctx.reply(t("context.progress"));
+      return {
+        finish: (outcome) => api.editMessageText(chatId, message.message_id, compactionResultText(outcome)),
+      };
+    });
+    safeBackgroundTask({
+      taskName: "session.summarize",
+      task: () => deps.manualCompaction.start(attempt, model),
+    });
+    await progress;
     return true;
   } catch (err) {
     clearActiveInlineMenu("context_compact_error", deps);

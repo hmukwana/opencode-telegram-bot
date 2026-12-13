@@ -7,13 +7,14 @@ import { setRuntimeMode } from "../../../src/runtime/mode.js";
 import type { ScheduledTask } from "../../../src/app/types/scheduled-task.js";
 import {
   __resetSettingsForTests,
+  clearProject,
+  clearSession,
   flushSettings,
-  getCompactOutputMode,
+  getOutputMode,
   getLastTodoSnapshot,
   getPromptQueueMode,
   getResponseStreamingMode,
   getSendDiffFileAttachments,
-  getPinnedDashboardEnabled,
   getSessionReplyReadState,
   getShowAssistantRunFooter,
   getShowBackgroundSessionNotifications,
@@ -21,7 +22,10 @@ import {
   getScheduledTasks,
   getTtsMode,
   loadSettings,
-  setCompactOutputMode,
+  setCurrentProject,
+  setCurrentSession,
+  setSelectionChangeListener,
+  setOutputMode,
   setLastTodoSnapshot,
   setPromptQueueMode,
   setScheduledTasks,
@@ -70,18 +74,18 @@ describe("app/stores/settings-store", () => {
     },
   );
 
-  it("uses disabled compact output mode by default", async () => {
+  it("uses full output mode by default", async () => {
     await loadSettings();
 
-    expect(getCompactOutputMode()).toBe(false);
+    expect(getOutputMode()).toBe("full");
   });
 
-  it("loads compact output mode from settings.json", async () => {
+  it("loads legacy compact output mode from settings.json", async () => {
     await writeFile(path.join(tempHome, "settings.json"), JSON.stringify({ compactOutputMode: true }));
 
     await loadSettings();
 
-    expect(getCompactOutputMode()).toBe(true);
+    expect(getOutputMode()).toBe("compact");
   });
 
   it("shows thinking content by default", async () => {
@@ -94,12 +98,6 @@ describe("app/stores/settings-store", () => {
     await loadSettings();
 
     expect(getShowAssistantRunFooter()).toBe(true);
-  });
-
-  it("enables the pinned session dashboard by default", async () => {
-    await loadSettings();
-
-    expect(getPinnedDashboardEnabled()).toBe(true);
   });
 
   it("shows background session notifications by default", async () => {
@@ -119,15 +117,15 @@ describe("app/stores/settings-store", () => {
     expect(getShowBackgroundSessionNotifications()).toBe(false);
   });
 
-  it("loads the pinned session dashboard setting from settings.json", async () => {
-    await writeFile(
-      path.join(tempHome, "settings.json"),
-      JSON.stringify({ pinnedDashboardEnabled: false }),
-    );
+  it("does not migrate legacy dashboard settings", async () => {
+    const settingsPath = path.join(tempHome, "settings.json");
+    const settings = JSON.stringify({ pinnedDashboardEnabled: false, pinnedMessageId: 99 });
+    await writeFile(settingsPath, settings);
 
     await loadSettings();
 
-    expect(getPinnedDashboardEnabled()).toBe(false);
+    await flushSettings();
+    expect(JSON.parse(await readFile(settingsPath, "utf-8"))).toMatchObject(JSON.parse(settings));
   });
 
   describe("prompt queue mode", () => {
@@ -226,17 +224,20 @@ describe("app/stores/settings-store", () => {
     await store.loadSettings();
 
     expect(store.getShowAssistantRunFooter()).toBe(false);
-    expect(store.getCompactOutputMode()).toBe(true);
+    expect(store.getOutputMode()).toBe("compact");
     expect(store.getDeleteCompactProgressOnFinish()).toBe(true);
     expect(store.getTtsMode()).toBe("auto");
     expect(store.getResponseStreamingMode()).toBe("draft");
     expect(store.getSendDiffFileAttachments()).toBe(false);
     expect(store.getShowThinkingContent()).toBe(false);
     expect(store.getPromptQueueMode()).toBe("queue");
-    expect(store.getPinnedDashboardEnabled()).toBe(false);
     expect(store.getShowBackgroundSessionNotifications()).toBe(false);
 
+    store.setShowAssistantRunFooter(false);
     await store.flushSettings();
+    const persisted = JSON.parse(await readFile(path.join(tempHome, "settings.json"), "utf-8"));
+    expect(persisted).not.toHaveProperty("pinnedDashboardEnabled");
+    expect(persisted).not.toHaveProperty("pinnedMessageId");
     vi.unstubAllEnvs();
     vi.resetModules();
   });
@@ -259,6 +260,71 @@ describe("app/stores/settings-store", () => {
     vi.unstubAllEnvs();
     vi.resetModules();
   });
+
+  it("notifies on selection identity changes and empty resets, but not a rename", () => {
+    const changed = vi.fn();
+    setSelectionChangeListener(changed);
+    const project = { id: "project", worktree: "/repo" };
+    const session = { id: "session", directory: project.worktree, title: "Initial" };
+    setCurrentProject(project);
+    setCurrentSession(session);
+    setCurrentSession({ ...session, title: "Renamed" });
+    expect(changed).toHaveBeenCalledTimes(2);
+
+    clearSession();
+    clearProject();
+    clearProject();
+    expect(changed).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([
+    [{ outputMode: "full", compactOutputMode: true }, { outputMode: "minimal" }, "full"],
+    [{ outputMode: "minimal", compactOutputMode: false }, { outputMode: "compact" }, "minimal"],
+    [{ compactOutputMode: false }, { outputMode: "minimal" }, "full"],
+    [{ compactOutputMode: true }, { outputMode: "minimal" }, "compact"],
+    [{}, { compactOutputMode: true, outputMode: "minimal" }, "minimal"],
+    [{}, { outputMode: "minimal", compactOutputMode: false }, "minimal"],
+    [{}, { compactOutputMode: false }, "full"],
+  ])("resolves saved %j and preset %j as %s", async (saved, preset, expected) => {
+    await writeFile(path.join(tempHome, "settings.json"), JSON.stringify(saved));
+    vi.resetModules();
+    vi.stubEnv("INITIAL_SETTINGS_PRESET", JSON.stringify(preset));
+    const store = await import("../../../src/app/stores/settings-store.js");
+
+    await store.loadSettings();
+    expect(store.getOutputMode()).toBe(expected);
+    await store.flushSettings();
+  });
+
+  it("rejects an invalid output mode preset even when a saved choice exists", async () => {
+    await writeFile(path.join(tempHome, "settings.json"), '{"outputMode":"full"}');
+    vi.resetModules();
+    vi.stubEnv("INITIAL_SETTINGS_PRESET", '{"outputMode":"quiet"}');
+    const store = await import("../../../src/app/stores/settings-store.js");
+
+    await expect(store.loadSettings()).rejects.toThrow(/invalid value for "outputMode"/);
+  });
+
+  it.each([undefined, "edit", "draft"] as const)(
+    "accepts the off preset without overwriting stored mode %s",
+    async (storedMode) => {
+      await writeFile(
+        path.join(tempHome, "settings.json"),
+        JSON.stringify({ responseStreamingMode: storedMode }),
+      );
+      vi.resetModules();
+      vi.stubEnv("INITIAL_SETTINGS_PRESET", '{"responseStreamingMode":"off"}');
+      vi.stubEnv("OPENCODE_TELEGRAM_HOME", tempHome);
+
+      const store = await import("../../../src/app/stores/settings-store.js");
+      await store.loadSettings();
+
+      expect(store.getResponseStreamingMode()).toBe(storedMode ?? "off");
+      await store.flushSettings();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    },
+  );
 
   it("does not overwrite a persisted background notifications setting with INITIAL_SETTINGS_PRESET", async () => {
     await writeFile(
@@ -338,12 +404,12 @@ describe("app/stores/settings-store", () => {
     expect(getResponseStreamingMode()).toBe("edit");
   });
 
-  it("loads response streaming mode from settings.json", async () => {
-    await writeFile(path.join(tempHome, "settings.json"), JSON.stringify({ responseStreamingMode: "draft" }));
+  it.each(["draft", "off"] as const)("loads response streaming mode %s from settings.json", async (mode) => {
+    await writeFile(path.join(tempHome, "settings.json"), JSON.stringify({ responseStreamingMode: mode }));
 
     await loadSettings();
 
-    expect(getResponseStreamingMode()).toBe("draft");
+    expect(getResponseStreamingMode()).toBe(mode);
   });
 
   it("loads diff file attachment setting from settings.json", async () => {
@@ -441,24 +507,22 @@ describe("app/stores/settings-store", () => {
     });
   });
 
-  it("persists compact output mode to settings.json", async () => {
+  it("saves output mode without changing other settings", async () => {
+    await writeFile(
+      path.join(tempHome, "settings.json"),
+      '{"compactOutputMode":true,"responseStreamingMode":"draft"}',
+    );
     await loadSettings();
 
-    setCompactOutputMode(true);
+    setOutputMode("minimal");
+    expect(getOutputMode()).toBe("minimal");
+    await flushSettings();
+    const settings = JSON.parse(await readFile(path.join(tempHome, "settings.json"), "utf-8"));
+    expect(settings).toMatchObject({ outputMode: "minimal", responseStreamingMode: "draft" });
+    expect(settings).not.toHaveProperty("compactOutputMode");
 
-    expect(getCompactOutputMode()).toBe(true);
-    await vi.waitFor(async () => {
-      const settings = JSON.parse(await readFile(path.join(tempHome, "settings.json"), "utf-8"));
-      expect(settings.compactOutputMode).toBe(true);
-    });
-
-    setCompactOutputMode(false);
-
-    expect(getCompactOutputMode()).toBe(false);
-    await vi.waitFor(async () => {
-      const settings = JSON.parse(await readFile(path.join(tempHome, "settings.json"), "utf-8"));
-      expect(settings.compactOutputMode).toBe(false);
-    });
+    await loadSettings();
+    expect(getOutputMode()).toBe("minimal");
   });
 
   it("persists thinking content setting to settings.json", async () => {
@@ -545,22 +609,22 @@ describe("app/stores/settings-store", () => {
   it("flushes a write queued by a fire-and-forget setter", async () => {
     await loadSettings();
 
-    setCompactOutputMode(true);
+    setOutputMode("compact");
     await flushSettings();
 
     const settings = JSON.parse(await readFile(path.join(tempHome, "settings.json"), "utf-8"));
-    expect(settings.compactOutputMode).toBe(true);
+    expect(settings.outputMode).toBe("compact");
   });
 
   it("flushes the whole queue of pending writes", async () => {
     await loadSettings();
 
-    setCompactOutputMode(true);
+    setOutputMode("compact");
     setShowThinkingContent(false);
     await flushSettings();
 
     const settings = JSON.parse(await readFile(path.join(tempHome, "settings.json"), "utf-8"));
-    expect(settings.compactOutputMode).toBe(true);
+    expect(settings.outputMode).toBe("compact");
     expect(settings.showThinkingContent).toBe(false);
   });
 
@@ -574,7 +638,7 @@ describe("app/stores/settings-store", () => {
       try {
         await loadSettings();
         if (kind === "setter") {
-          setCompactOutputMode(true);
+          setOutputMode("compact");
         } else {
           void setScheduledTasksConfirmed([]);
         }
@@ -611,7 +675,7 @@ describe("app/stores/settings-store", () => {
     }));
     try {
       await loadSettings();
-      setCompactOutputMode(true);
+      setOutputMode("compact");
       await flushSettings();
       expect(process.env.OPENCODE_TELEGRAM_HOME).toBe(otherHome);
       const rotated = JSON.parse(await readFile(path.join(tempHome, "settings.json.bak"), "utf8"));
@@ -619,7 +683,7 @@ describe("app/stores/settings-store", () => {
       expect(await readFile(path.join(otherHome, "settings.json.bak"), "utf8")).toBe(sentinel);
       expect(
         JSON.parse(await readFile(path.join(tempHome, "settings.json"), "utf8")),
-      ).toMatchObject({ compactOutputMode: true });
+      ).toMatchObject({ outputMode: "compact" });
     } finally {
       await flushSettings();
       vi.doUnmock("fs/promises");
@@ -669,11 +733,11 @@ describe("app/stores/settings-store", () => {
       expect(await exists(backupPath())).toBe(false);
       expect(await exists(tempPath())).toBe(false);
 
-      setCompactOutputMode(true);
+      setOutputMode("compact");
       await flushSettings();
 
       expect(JSON.parse(await readFile(settingsPath(), "utf8"))).toMatchObject({
-        compactOutputMode: true,
+        outputMode: "compact",
       });
       expect(await exists(tempPath())).toBe(false);
     });
@@ -681,15 +745,15 @@ describe("app/stores/settings-store", () => {
     it("keeps the previous version in settings.json.bak on the next write", async () => {
       await loadSettings();
 
-      setCompactOutputMode(true);
+      setOutputMode("compact");
       await flushSettings();
-      setCompactOutputMode(false);
+      setOutputMode("full");
       await flushSettings();
 
       const settings = JSON.parse(await readFile(settingsPath(), "utf-8"));
       const backup = JSON.parse(await readFile(backupPath(), "utf-8"));
-      expect(settings.compactOutputMode).toBe(false);
-      expect(backup.compactOutputMode).toBe(true);
+      expect(settings.outputMode).toBe("full");
+      expect(backup.outputMode).toBe("compact");
       expect(await exists(tempPath())).toBe(false);
     });
 
@@ -699,7 +763,7 @@ describe("app/stores/settings-store", () => {
 
       await loadSettings();
 
-      expect(getCompactOutputMode()).toBe(true);
+      expect(getOutputMode()).toBe("compact");
     });
 
     it("recovers settings from the backup when settings.json is missing", async () => {
@@ -765,7 +829,7 @@ describe("app/stores/settings-store", () => {
     it("starts with empty settings when neither file exists", async () => {
       await expect(loadSettings()).resolves.toBeUndefined();
 
-      expect(getCompactOutputMode()).toBe(false);
+      expect(getOutputMode()).toBe("full");
     });
 
     it("ignores a corrupted backup when settings.json is readable", async () => {
@@ -774,7 +838,7 @@ describe("app/stores/settings-store", () => {
 
       await loadSettings();
 
-      expect(getCompactOutputMode()).toBe(true);
+      expect(getOutputMode()).toBe("compact");
     });
 
     it("keeps scheduled tasks when settings.json is corrupted after a write", async () => {
@@ -793,12 +857,12 @@ describe("app/stores/settings-store", () => {
   it("persists response streaming mode to settings.json", async () => {
     await loadSettings();
 
-    setResponseStreamingMode("draft");
+    setResponseStreamingMode("off");
 
-    expect(getResponseStreamingMode()).toBe("draft");
+    expect(getResponseStreamingMode()).toBe("off");
     await vi.waitFor(async () => {
       const settings = JSON.parse(await readFile(path.join(tempHome, "settings.json"), "utf-8"));
-      expect(settings.responseStreamingMode).toBe("draft");
+      expect(settings.responseStreamingMode).toBe("off");
     });
   });
 });

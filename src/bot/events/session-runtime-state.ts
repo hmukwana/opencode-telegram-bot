@@ -7,6 +7,7 @@ import { TOOL_ELAPSED_THRESHOLD_MS } from "../../app/formatters/duration-formatt
 import { ToolMessageBatcher } from "../../app/formatters/tool-message-batcher.js";
 import { logger } from "../../utils/logger.js";
 import {
+  getOutputMode,
   getResponseStreamingMode,
   type ResponseStreamingMode,
 } from "../../app/stores/settings-store.js";
@@ -17,6 +18,7 @@ import { ToolCallStreamer } from "../streaming/tool-call-streamer.js";
 import { TodoSnapshotManager } from "../streaming/todo-snapshot-manager.js";
 import { RunningToolTracker, type RunningToolTick } from "../streaming/running-tool-tracker.js";
 import { CompactProgressStreamer } from "../streaming/compact-progress-streamer.js";
+import { MinimalProgress } from "../streaming/minimal-progress.js";
 import { getSessionStreamThrottleMs } from "../streaming/stream-throttle.js";
 import { setResponseStreamerForReconciliation } from "../../app/services/busy-reconciliation-service.js";
 import {
@@ -36,6 +38,7 @@ type ReplyKeyboard = NonNullable<
 export interface SessionRuntimeStateOptions {
   policy: SessionTargetPolicy;
   getReplyKeyboard: () => ReplyKeyboard | undefined;
+  isMinimalWorkBlocked?: (sessionId: string) => boolean;
 }
 
 export interface UndeliveredAssistantDraft {
@@ -83,6 +86,7 @@ function deleteSessionKeys(map: Map<string, unknown>, sessionId: string): void {
  */
 export class SessionRuntimeState {
   readonly delivery = new TelegramEventDelivery();
+  readonly minimalProgress = new MinimalProgress(this.delivery);
   readonly assistantEditStreamer: ResponseStreamer;
   readonly assistantDraftStreamer: ResponseStreamer;
   readonly thinkingStreamer: ResponseStreamer;
@@ -93,6 +97,7 @@ export class SessionRuntimeState {
   readonly runningToolTracker: RunningToolTracker;
 
   private readonly policy: SessionTargetPolicy;
+  private readonly isMinimalWorkBlocked: SessionRuntimeStateOptions["isMinimalWorkBlocked"];
   private runningToolHooks: RunningToolHooks | null = null;
   private readonly assistantStreamModes = new Map<string, ResponseStreamingMode>();
   // Full text of each streamed reply, and how much of it was already sent
@@ -123,8 +128,9 @@ export class SessionRuntimeState {
   private readonly compactActivityBySession = new Map<string, CompactActivity>();
   private readonly subagentSnapshots = new Map<string, SubagentInfo[]>();
 
-  constructor({ policy, getReplyKeyboard }: SessionRuntimeStateOptions) {
+  constructor({ policy, getReplyKeyboard, isMinimalWorkBlocked }: SessionRuntimeStateOptions) {
     this.policy = policy;
+    this.isMinimalWorkBlocked = isMinimalWorkBlocked;
 
     this.runningToolTracker = new RunningToolTracker({
       thresholdMs: TOOL_ELAPSED_THRESHOLD_MS,
@@ -162,7 +168,7 @@ export class SessionRuntimeState {
       },
     });
 
-    this.assistantEditStreamer = this.createEditResponseStreamer();
+    this.assistantEditStreamer = this.createEditResponseStreamer(true);
     this.assistantDraftStreamer = this.createDraftResponseStreamer();
     this.thinkingStreamer = this.createEditResponseStreamer();
     setResponseStreamerForReconciliation({
@@ -240,12 +246,60 @@ export class SessionRuntimeState {
     this.runningToolHooks = hooks;
   }
 
+  noteMinimalWork(sessionId: string, activity?: { messageId?: string; callId?: string }): void {
+    if (getOutputMode() !== "minimal") return;
+    const destination = this.getForegroundDestination(sessionId);
+    if (destination) {
+      this.minimalProgress.activity(
+        sessionId,
+        destination,
+        this.isMinimalWorkBlocked?.(sessionId) ?? false,
+        activity,
+      );
+    }
+  }
+
+  trackMinimalReply(sessionId: string, messageId: string): void {
+    if (getOutputMode() === "minimal" && this.policy.isForegroundSession(sessionId)) {
+      this.minimalProgress.trackReply(sessionId, messageId);
+    }
+  }
+
+  finishMinimalReply(sessionId: string, messageId: string): void {
+    this.minimalProgress.completeReply(
+      sessionId,
+      messageId,
+      getOutputMode() === "minimal" &&
+        this.policy.isForegroundSession(sessionId) &&
+        !this.isMinimalWorkBlocked?.(sessionId),
+    );
+  }
+
   // --- assistant response streams ---
 
   getAssistantStreamMode(sessionId: string, messageId: string): ResponseStreamingMode {
     return (
       this.assistantStreamModes.get(sessionKey(sessionId, messageId)) ?? getResponseStreamingMode()
     );
+  }
+
+  captureAssistantStreamMode(sessionId: string, messageId: string): void {
+    const key = sessionKey(sessionId, messageId);
+    if (!this.assistantStreamModes.has(key)) {
+      this.assistantStreamModes.set(key, getResponseStreamingMode());
+    }
+  }
+
+  forgetUnstreamedAssistantMode(sessionId: string, messageId: string): void {
+    const key = sessionKey(sessionId, messageId);
+    if (!this.assistantLatestTexts.has(key)) this.assistantStreamModes.delete(key);
+  }
+
+  discardPendingOffReply(sessionId: string, messageId: string): boolean {
+    const key = sessionKey(sessionId, messageId);
+    if (this.assistantStreamModes.get(key) !== "off") return false;
+    this.assistantStreamModes.delete(key);
+    return true;
   }
 
   markAssistantCompletionStarted(sessionId: string, messageId: string): void {
@@ -261,9 +315,9 @@ export class SessionRuntimeState {
     messageId: string,
     payload: StreamingMessagePayload,
   ): void {
+    this.captureAssistantStreamMode(sessionId, messageId);
     const mode = this.getAssistantStreamMode(sessionId, messageId);
-    this.assistantStreamModes.set(sessionKey(sessionId, messageId), mode);
-    this.getAssistantStreamer(mode).enqueue(sessionId, messageId, payload);
+    if (mode !== "off") this.getAssistantStreamer(mode).enqueue(sessionId, messageId, payload);
   }
 
   async completeAssistantResponse(
@@ -271,14 +325,12 @@ export class SessionRuntimeState {
     messageId: string,
     payload?: StreamingMessagePayload,
     options?: Parameters<ResponseStreamer["complete"]>[3],
+    mode = this.getAssistantStreamMode(sessionId, messageId),
   ) {
-    const mode = this.getAssistantStreamMode(sessionId, messageId);
-    const result = await this.getAssistantStreamer(mode).complete(
-      sessionId,
-      messageId,
-      payload,
-      options,
-    );
+    const result =
+      mode === "off"
+        ? { streamed: false, telegramMessageIds: [] }
+        : await this.getAssistantStreamer(mode).complete(sessionId, messageId, payload, options);
     this.deleteAssistantResponseRecords(sessionId, messageId);
     return result;
   }
@@ -294,8 +346,9 @@ export class SessionRuntimeState {
     payload?: StreamingMessagePayload,
     options?: Parameters<ResponseStreamer["complete"]>[3],
   ) {
+    this.captureAssistantStreamMode(sessionId, messageId);
     const mode = this.getAssistantStreamMode(sessionId, messageId);
-    this.assistantStreamModes.set(sessionKey(sessionId, messageId), mode);
+    if (mode === "off") return { streamed: false, telegramMessageIds: [] };
     return this.getAssistantStreamer(mode).complete(sessionId, messageId, payload, options);
   }
 
@@ -379,8 +432,8 @@ export class SessionRuntimeState {
       }
 
       const messageId = key.slice(sessionPrefix.length);
-      if (this.getAssistantStreamMode(sessionId, messageId) !== "draft" &&
-          !this.replyDocumentGates.has(key)) {
+      const mode = this.getAssistantStreamMode(sessionId, messageId);
+      if (mode === "off" || (mode !== "draft" && !this.replyDocumentGates.has(key))) {
         continue;
       }
 
@@ -449,8 +502,17 @@ export class SessionRuntimeState {
   hasActiveAssistantResponse(sessionId: string): boolean {
     return (
       this.assistantEditStreamer.hasActiveStream(sessionId) ||
-      this.assistantDraftStreamer.hasActiveStream(sessionId)
+      this.assistantDraftStreamer.hasActiveStream(sessionId) ||
+      this.hasOffAssistantResponse(sessionId)
     );
+  }
+
+  hasOffAssistantResponse(sessionId: string): boolean {
+    const prefix = `${sessionId}:`;
+    for (const [key, mode] of this.assistantStreamModes) {
+      if (mode === "off" && key.startsWith(prefix)) return true;
+    }
+    return false;
   }
 
   // --- order of a reply and what follows it ---
@@ -744,6 +806,7 @@ export class SessionRuntimeState {
 
   /** Drops everything one session holds; other sessions keep running. */
   clearSession(sessionId: string, reason: string): void {
+    this.minimalProgress.clear(sessionId);
     this.todoSnapshots.cancelPending(sessionId);
     this.clearAssistantResponseSession(sessionId, reason);
     this.thinkingStreamer.clearSession(sessionId, reason);
@@ -756,11 +819,14 @@ export class SessionRuntimeState {
   }
 
   /** Drops all output of all sessions; queued completion work is kept. */
-  clearAllOutput(reason: string): void {
+  clearAllOutput(reason: string, previousSessionId?: string | null): void {
+    if (previousSessionId !== null) this.minimalProgress.clear(previousSessionId);
     this.todoSnapshots.cancelPending();
     this.toolMessageBatcher.clearAll(reason);
     this.toolCallStreamer.clearAll(reason);
-    this.assistantStreamModes.clear();
+    // A deferred session-switch clear must not erase modes captured for the new session.
+    if (previousSessionId === undefined) this.assistantStreamModes.clear();
+    else if (previousSessionId !== null) deleteSessionKeys(this.assistantStreamModes, previousSessionId);
     this.assistantLatestTexts.clear();
     this.assistantDeliveredTexts.clear();
     this.assistantDocumentOccurrences.clear();
@@ -798,7 +864,7 @@ export class SessionRuntimeState {
     this.begunReplies.delete(key);
   }
 
-  private getAssistantStreamer(mode: ResponseStreamingMode): ResponseStreamer {
+  private getAssistantStreamer(mode: Exclude<ResponseStreamingMode, "off">): ResponseStreamer {
     return mode === "draft" ? this.assistantDraftStreamer : this.assistantEditStreamer;
   }
 
@@ -833,9 +899,15 @@ export class SessionRuntimeState {
     return destination;
   }
 
-  private createEditResponseStreamer(): ResponseStreamer {
+  private createEditResponseStreamer(assistant = false): ResponseStreamer {
     return new ResponseStreamer({
       throttleMs: getSessionStreamThrottleMs,
+      ...(assistant
+        ? {
+            beforeSend: (sessionId, messageId) =>
+              this.minimalProgress.beforeReply(sessionId, messageId),
+          }
+        : {}),
       sendPart: (part, options, sessionId) =>
         this.delivery.sendRenderedPart(
           this.requireDestination(sessionId, "streamed send"),
@@ -858,6 +930,7 @@ export class SessionRuntimeState {
   private createDraftResponseStreamer(): ResponseStreamer {
     return new ResponseStreamer({
       throttleMs: getSessionStreamThrottleMs,
+      beforeSend: (sessionId, messageId) => this.minimalProgress.beforeReply(sessionId, messageId),
       sendPart: (part, _options, sessionId) =>
         this.delivery.sendDraftPart(this.requireDestination(sessionId, "draft send"), part),
       editPart: (messageId, part, _options, sessionId) =>

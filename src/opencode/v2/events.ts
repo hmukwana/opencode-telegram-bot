@@ -15,6 +15,24 @@ import {
 export interface V1GlobalEvent {
   directory?: string;
   payload: Event;
+  backgroundOnly?: true;
+}
+
+function manualCompactionSignal(
+  id: string,
+  sessionID: string,
+  inputID: string,
+  phase: "delivered" | "started" | "failed" | "cancelled",
+): Event {
+  return {
+    id,
+    type: "manual_compaction.changed",
+    properties: { sessionID, inputID, phase },
+  } as unknown as Event;
+}
+
+function liveToolActivitySignal(id: string, sessionID: string, callID: string): Event {
+  return { id, type: "tool.live_activity", properties: { sessionID, callID } } as unknown as Event;
 }
 
 type ToolInput = Record<string, unknown>;
@@ -65,6 +83,7 @@ interface SessionState {
   parentID?: string;
   title?: string;
   created?: number;
+  executionEnd?: { time: number; error?: string };
 }
 
 export interface V2EventTranslatorOptions {
@@ -138,6 +157,7 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
   const assistantInfo = (
     messageID: string,
     extra: {
+      sessionID?: string;
       completed?: number;
       tokens?: {
         input: number;
@@ -151,7 +171,7 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
     } = {},
   ): Event => {
     const state = messages.get(messageID);
-    const sessionID = state?.sessionID ?? "";
+    const sessionID = state?.sessionID ?? extra.sessionID ?? "";
     const directory = sessions.get(sessionID)?.directory ?? "";
     return {
       id: `${messageID}:updated`,
@@ -270,6 +290,12 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
     return part ? [partUpdated(part, created)] : [];
   };
 
+  const rememberExecutionEnd = (sessionID: string, time: number, error?: string): void => {
+    const session = sessions.get(sessionID) ?? {};
+    session.executionEnd = { time, ...(error !== undefined ? { error } : {}) };
+    sessions.set(sessionID, session);
+  };
+
   const translatePayload = (event: OpenCodeEvent, restarted?: boolean): Event[] => {
     const created =
       "created" in event && typeof event.created === "number" ? event.created : Date.now();
@@ -277,7 +303,7 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
     switch (event.type) {
       case "server.connected": {
         // Calls started before this connection never get a start here: their later events
-        // are dropped rather than shown under a made-up name.
+        // are not projected to named tools.
         tools.clear();
         const properties: ConnectedEventProperties = restarted === undefined ? {} : { restarted };
         return [{ id: event.id, type: "server.connected", properties } as Event];
@@ -286,6 +312,7 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
       case "session.created": {
         const data = event.data;
         sessions.set(data.sessionID, {
+          ...sessions.get(data.sessionID),
           directory: data.location.directory,
           projectID: data.projectID,
           ...(data.parentID ? { parentID: data.parentID } : {}),
@@ -331,6 +358,7 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
         ];
 
       case "session.deleted":
+        sessions.delete(event.data.sessionID);
         return [
           {
             id: event.id,
@@ -342,7 +370,9 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
           },
         ];
 
-      case "session.execution.started":
+      case "session.execution.started": {
+        const session = sessions.get(event.data.sessionID);
+        if (session) delete session.executionEnd;
         return [
           {
             id: event.id,
@@ -350,10 +380,12 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
             properties: { sessionID: event.data.sessionID, status: { type: "busy" } },
           },
         ];
+      }
 
       // A background subagent ends with its child session; its parent's task call ends there too.
       case "session.execution.succeeded":
       case "session.execution.interrupted":
+        rememberExecutionEnd(event.data.sessionID, created);
         return [
           ...idleEvents(
             event.data.sessionID,
@@ -365,6 +397,7 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
         ];
 
       case "session.execution.failed":
+        rememberExecutionEnd(event.data.sessionID, created, event.data.error.message);
         return [
           {
             id: `${event.id}:error`,
@@ -409,13 +442,20 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
         inbox.set(event.data.inboxID, event.data.item);
         return [];
 
-      case "session.inbox.cancelled":
+      case "session.inbox.cancelled": {
+        const item = inbox.get(event.data.inboxID);
         inbox.delete(event.data.inboxID);
-        return [];
+        return !item || item.type === "compaction"
+          ? [manualCompactionSignal(event.id, event.data.sessionID, event.data.inboxID, "cancelled")]
+          : [];
+      }
 
       case "session.inbox.delivered": {
         const item = inbox.get(event.data.inboxID);
         inbox.delete(event.data.inboxID);
+        if (item?.type === "compaction") {
+          return [manualCompactionSignal(event.id, event.data.sessionID, event.data.inboxID, "delivered")];
+        }
         if (!item || item.type !== "user" || isGoalInternalMetadata(item.payload.metadata)) {
           return [];
         }
@@ -499,6 +539,7 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
             created,
           ),
           assistantInfo(data.assistantMessageID, {
+            sessionID: data.sessionID,
             completed: created,
             tokens: data.tokens,
             cost: data.cost,
@@ -615,7 +656,7 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
         const data = event.data;
         const call = tools.get(data.id);
         if (!call) {
-          return [];
+          return [liveToolActivitySignal(event.id, data.sessionID, data.id)];
         }
         call.input = toV1ToolInput(call.tool, data.input);
         call.start = created;
@@ -632,7 +673,8 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
         const data = event.data;
         const call = tools.get(data.id);
         if (!call) {
-          return [];
+          if (Array.from(backgroundCalls.values()).some(({ callID }) => callID === data.id)) return [];
+          return [liveToolActivitySignal(event.id, data.sessionID, data.id)];
         }
         call.metadata = toV1ToolMetadata(call.tool, { ...call.metadata, ...data.metadata });
         const part = toolPart(data.id, {
@@ -657,29 +699,49 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
         const output = toolContentText(data.content);
         tools.delete(data.id);
 
-        // V2 reports a background command or subagent done as soon as it is launched; it
-        // stays a running tool here until the operation itself ends.
-        const key = metadata.status === "running" ? backgroundKey(metadata) : null;
+        // A subagent return can report a running child even when the call had no
+        // background argument. Progress metadata alone is not evidence of an early return.
+        const childId =
+          call.tool === "task" && typeof metadata.sessionID === "string"
+            ? metadata.sessionID
+            : undefined;
+        const explicitBackground = call.input.background === true || metadata.background === true;
+        const childStillRunning =
+          childId !== undefined &&
+          (data.metadata?.status === "running" ||
+            (explicitBackground && metadata.status === "running"));
+        const childEnd = childStillRunning ? sessions.get(childId)?.executionEnd : undefined;
+        const alreadyEnded = childEnd && childEnd.time >= call.start ? childEnd : undefined;
+        const key =
+          call.tool === "task"
+            ? childStillRunning && !alreadyEnded
+              ? `session:${childId}`
+              : null
+            : metadata.status === "running"
+              ? backgroundKey(metadata)
+              : null;
         if (key) {
-          backgroundCalls.set(key, { ...call, metadata, callID: data.id, output });
+          const runningMetadata = childStillRunning ? { ...metadata, background: true } : metadata;
+          backgroundCalls.set(key, { ...call, metadata: runningMetadata, callID: data.id, output });
           const part = toolPart(
             data.id,
-            { status: "running", input: call.input, metadata, time: { start: call.start } },
+            {
+              status: "running",
+              input: call.input,
+              metadata: runningMetadata,
+              time: { start: call.start },
+            },
             call,
           );
           return part ? [partUpdated(part, created)] : [];
         }
 
+        const time = { start: call.start, end: alreadyEnded?.time ?? created };
         const part = toolPart(
           data.id,
-          {
-            status: "completed",
-            input: call.input,
-            output,
-            title: "",
-            metadata,
-            time: { start: call.start, end: created },
-          },
+          alreadyEnded?.error !== undefined
+            ? { status: "error", input: call.input, error: alreadyEnded.error, metadata, time }
+            : { status: "completed", input: call.input, output, title: "", metadata, time },
           call,
         );
         return part ? [partUpdated(part, created)] : [];
@@ -701,6 +763,15 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
         tools.delete(data.id);
         return part ? [partUpdated(part, created)] : [];
       }
+
+      case "session.compaction.started":
+      case "session.compaction.failed":
+        return event.data.reason === "manual" && event.data.inputID
+          ? [manualCompactionSignal(
+              event.id, event.data.sessionID, event.data.inputID,
+              event.type === "session.compaction.started" ? "started" : "failed",
+            )]
+          : [];
 
       case "session.compaction.ended":
         return [
@@ -762,14 +833,20 @@ export function createV2EventTranslator(options: V2EventTranslatorOptions = {}) 
   return (event: OpenCodeEvent, restarted?: boolean): V1GlobalEvent[] => {
     const location = "location" in event ? event.location?.directory : undefined;
     const data = "data" in event ? (event.data as { sessionID?: unknown }) : undefined;
-    const sessionID = typeof data?.sessionID === "string" ? data.sessionID : undefined;
+    const sessionID =
+      event.type === "form.created"
+        ? event.data.form.sessionID
+        : typeof data?.sessionID === "string" ? data.sessionID : undefined;
     if (sessionID) {
       rememberDirectory(sessionID, location);
     }
     const directory = location ?? (sessionID ? sessions.get(sessionID)?.directory : undefined);
+    const lateCompletion =
+      event.type === "session.step.ended" && !messages.has(event.data.assistantMessageID);
     return translatePayload(event, restarted).map((payload) => ({
       ...(directory ? { directory } : {}),
       payload,
+      ...(lateCompletion && payload.type === "message.updated" ? { backgroundOnly: true } : {}),
     }));
   };
 }

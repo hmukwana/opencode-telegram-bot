@@ -12,14 +12,17 @@ import {
 } from "../../app/services/assistant-document-service.js";
 import { telegramOutageNoticeService } from "../../app/services/telegram-outage-notice-service.js";
 import {
+  assistantMarkdownSource,
   collectAssistantFileLinks,
   projectAssistantFileLabels,
   type AssistantFileLink,
+  type AssistantMarkdownSource,
 } from "../render/assistant-file-links.js";
 import { sendBotText } from "./telegram-text.js";
 
 export interface PreparedAssistantDocuments {
   text: string;
+  markdown?: AssistantMarkdownSource;
   documents: Array<AssistantFileLink & { kind: AssistantDocumentKind }>;
   directory: string | undefined;
   canDeliver: () => boolean;
@@ -39,7 +42,9 @@ export async function prepareAssistantDocuments(
     ...new Set(links.map((link) => link.path)),
   ]);
   const qualifies = (link: AssistantFileLink): boolean => kinds.get(link.path) !== "directory";
-  prepared.text = projectAssistantFileLabels(text, textLinks.filter(qualifies));
+  const projectedLinks = textLinks.filter(qualifies);
+  prepared.text = projectAssistantFileLabels(text, projectedLinks);
+  if (text.includes("$")) prepared.markdown = assistantMarkdownSource(text, projectedLinks, source);
   prepared.documents = links.filter(qualifies).map((link) => ({
     ...link,
     kind: kinds.get(link.path) ?? "unknown",
@@ -57,6 +62,7 @@ export async function deliverAssistantDocuments(
   api: Pick<Api<RawApi>, "sendDocument" | "sendMessage">,
   chatId: number,
   options?: { disable_notification?: boolean },
+  beforeReply?: () => Promise<void> | undefined,
 ): Promise<void> {
   for (const document of prepared.documents) {
     if (!prepared.canDeliver()) return;
@@ -70,6 +76,9 @@ export async function deliverAssistantDocuments(
       await waitForDocumentSlot();
       if (!prepared.canDeliver()) return;
       try {
+        const beforeSend = beforeReply?.();
+        if (beforeSend) await beforeSend;
+        if (!prepared.canDeliver()) return;
         await api.sendDocument(chatId, new InputFile(result.bytes, filename), {
           ...options,
           caption: name,
@@ -83,6 +92,9 @@ export async function deliverAssistantDocuments(
     await waitForDocumentSlot();
     if (!prepared.canDeliver()) return;
     try {
+      const beforeSend = beforeReply?.();
+      if (beforeSend) await beforeSend;
+      if (!prepared.canDeliver()) return;
       await sendBotText({
         api,
         chatId,

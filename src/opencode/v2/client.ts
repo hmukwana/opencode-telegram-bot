@@ -1,4 +1,10 @@
-import type { Event, FilePartInput, OpencodeClient, TextPartInput } from "@opencode-ai/sdk/v2";
+import type {
+  Event,
+  FilePartInput,
+  OpencodeClient,
+  SnapshotFileDiff,
+  TextPartInput,
+} from "@opencode-ai/sdk/v2";
 import {
   OpenCode,
   type FormInfo,
@@ -6,6 +12,8 @@ import {
   type SessionInboxItem,
 } from "@opencode/client";
 import { Service } from "@opencode/client/service";
+import type { V2CompactionState } from "../manual-compaction.js";
+import { getOpencodeServerTargetRevision } from "../server-target.js";
 import { createV2EventTranslator, type V1GlobalEvent } from "./events.js";
 import {
   toFormAnswer,
@@ -58,6 +66,17 @@ export interface V2ClientExtension {
       /** Ids of the messages still waiting in the session inbox. */
       list: (params: { sessionID: string }) => Promise<Result<string[]>>;
       cancel: (params: { sessionID: string; inboxID: string }) => Promise<Result<true>>;
+    };
+    /** The net session diff, or null if OpenCode rejects a range spanning a location change. */
+    dashboardDiff: (sessionID: string) => Promise<Result<SnapshotFileDiff[] | null>>;
+    /** A null ID means the recorded session has never changed locations. */
+    latestLocationChange: (sessionID: string) => Promise<Result<string | null>>;
+    manualCompaction: {
+      start: (sessionID: string, id: string) => Promise<Result<string>>;
+      inspect: (sessionID: string, id: string, signal?: AbortSignal) => Promise<Result<V2CompactionState>>;
+      waitForIdle: (sessionID: string) => Promise<Result<true>>;
+      withdraw: (sessionID: string, id: string, signal?: AbortSignal) => Promise<Result<true>>;
+      interrupt: (sessionID: string) => Promise<Result<boolean>>;
     };
   };
   location: {
@@ -202,23 +221,26 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
   // connect, so an options object with getters follows a server switch.
   const client: OpenCodeClient = OpenCode.make(options);
 
-  // Replies to V2 forms and permissions need the session and, for forms, the fields;
-  // both are learned from the lists and the event stream.
-  const forms = new Map<string, FormInfo>();
-  const permissionSessions = new Map<string, string>();
-  // A message queued before the event stream reconnected is delivered on the new stream.
-  const inboxItems = new Map<string, SessionInboxItem>();
-
-  const rememberForm = (form: FormInfo) => {
-    forms.set(form.id, form);
+  const createEventState = (revision: number) => ({
+    revision,
+    forms: new Map<string, FormInfo>(),
+    permissionSessions: new Map<string, string>(),
+    // Inbox pickups can arrive after a same-server reconnect.
+    inboxItems: new Map<string, SessionInboxItem>(),
+    lastServerPid: null as number | null,
+  });
+  let eventState = createEventState(getOpencodeServerTargetRevision());
+  const getEventState = () => {
+    const revision = getOpencodeServerTargetRevision();
+    if (eventState.revision !== revision) eventState = createEventState(revision);
+    return eventState;
   };
 
-  // The process behind the last stream connection: a different one on the next connection
-  // means the server restarted in between.
-  let lastServerPid: number | null = null;
-
   /** Whether the server restarted since the previous connection; undefined when unknown. */
-  async function readServerRestart(): Promise<boolean | undefined> {
+  async function readServerRestart(
+    state: ReturnType<typeof createEventState>,
+    signal?: AbortSignal,
+  ): Promise<boolean | undefined> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const info = await Promise.race([
@@ -227,16 +249,22 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
           timer = setTimeout(() => resolve(null), SERVER_IDENTITY_TIMEOUT_MS);
         }),
       ]);
+      if (signal?.aborted) return undefined;
       if (!info) {
         // The server behind this connection is unknown: the next answer cannot be compared.
-        lastServerPid = null;
+        state.lastServerPid = null;
         return undefined;
       }
-      const previousPid = lastServerPid;
-      lastServerPid = info.pid;
-      return previousPid === null ? undefined : previousPid !== info.pid;
+      const previousPid = state.lastServerPid;
+      state.lastServerPid = info.pid;
+      if (previousPid === null) return undefined;
+      if (previousPid === info.pid) return false;
+      state.forms.clear();
+      state.permissionSessions.clear();
+      state.inboxItems.clear();
+      return true;
     } catch {
-      lastServerPid = null;
+      if (!signal?.aborted) state.lastServerPid = null;
       return undefined;
     } finally {
       clearTimeout(timer);
@@ -314,6 +342,35 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
     return all;
   }
 
+  async function readDashboardDiff(sessionID: string): Promise<SnapshotFileDiff[] | null> {
+    const { data: [first] } = await client.message.list({
+      sessionID, type: "user", order: "asc", limit: 1,
+    });
+    if (!first) return [];
+    const { data: [last] } = await client.message.list({
+      sessionID, type: "user", order: "desc", limit: 1,
+    });
+    if (!last) return [];
+    if (first.type !== "user" || last.type !== "user") {
+      throw new Error("OpenCode returned a non-user message for the dashboard diff range");
+    }
+    try {
+      const diff = await client.session.diff({ sessionID, from: first.id, to: last.id, context: 0 });
+      return diff.map(toV1FileDiff);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.name === "InvalidRequestError" &&
+        "field" in error &&
+        error.field === "to" &&
+        error.message === "Turn range spans a location change"
+      ) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   async function sessionMessages(sessionID: string, limit?: number): Promise<V1MessageWithParts[]> {
     const [session, messages] = await Promise.all([
       client.session.get({ sessionID }),
@@ -363,7 +420,11 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
     });
   }
 
-  async function findForm(requestID: string, sessionID?: string): Promise<FormInfo> {
+  async function findForm(
+    forms: Map<string, FormInfo>,
+    requestID: string,
+    sessionID?: string,
+  ): Promise<FormInfo> {
     const cached = forms.get(requestID);
     if (cached) {
       return cached;
@@ -372,14 +433,15 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
       throw new Error(`Unknown question request: ${requestID}`);
     }
     const form = await client.session.form.get({ sessionID, formID: requestID });
-    rememberForm(form);
+    forms.set(form.id, form);
     return form;
   }
 
   function translatedStream(signal?: AbortSignal): AsyncGenerator<V1GlobalEvent> {
+    const state = getEventState();
     const translate = createV2EventTranslator({
-      onForm: rememberForm,
-      inbox: inboxItems,
+      onForm: (form) => state.forms.set(form.id, form),
+      inbox: state.inboxItems,
     });
     const queue: V1GlobalEvent[] = [];
     let wake: (() => void) | null = null;
@@ -414,12 +476,14 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
           ...(signal ? { signal } : {}),
           onActivity,
         })) {
+          if (signal?.aborted || state !== getEventState()) break;
           // Read before the connect is handed on, so it is known ahead of the events after it.
           const restarted =
-            event.type === "server.connected" ? await readServerRestart() : undefined;
+            event.type === "server.connected" ? await readServerRestart(state, signal) : undefined;
+          if (signal?.aborted || state !== getEventState()) break;
           for (const translated of translate(event, restarted)) {
             if (translated.payload.type === "permission.asked") {
-              permissionSessions.set(
+              state.permissionSessions.set(
                 translated.payload.properties.id,
                 translated.payload.properties.sessionID,
               );
@@ -632,6 +696,49 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
             return true as const;
           }),
       },
+      manualCompaction: {
+        start: (sessionID: string, id: string) =>
+          run(async () => (await client.session.compact(
+            { sessionID, id, delivery: "queue" },
+            { signal: AbortSignal.timeout(5_000) },
+          )).id),
+        inspect: (sessionID: string, id: string, signal = AbortSignal.timeout(5_000)) =>
+          run(async (): Promise<V2CompactionState> => {
+            const options = { signal };
+            const pending = await client.session.inbox.list({ sessionID }, options);
+            if (pending.some((item) => item.id === id && item.type === "compaction")) return "pending";
+            try {
+              const message = await client.session.message.get({ sessionID, messageID: id }, options);
+              if (message.type !== "compaction" || message.reason !== "manual") return "missing";
+              if (message.status === "completed") return "success";
+              if (message.status === "running") return "running";
+              return message.error.type === "aborted" || message.error.type === "compaction.interrupted"
+                ? "interrupted"
+                : "failure";
+            } catch (error) {
+              if (!(error instanceof Error && isNotFound(error))) throw error;
+              // The promotion may have removed the inbox item before the durable message
+              // is readable. A live execution is not proof of absence.
+              const active = await client.session.active(options);
+              return Object.hasOwn(active, sessionID) ? "unverified" : "missing";
+            }
+          }),
+        withdraw: (sessionID: string, id: string, signal = AbortSignal.timeout(5_000)) =>
+          run(async () => {
+            await client.session.inbox.cancel({ sessionID, inboxID: id }, { signal });
+            return true as const;
+          }),
+        waitForIdle: (sessionID: string) =>
+          run(async () => {
+            await client.session.wait({ sessionID }, { signal: AbortSignal.timeout(1_500) });
+            return true as const;
+          }),
+        interrupt: (sessionID: string) =>
+          run(async () => (await client.session.interrupt(
+            { sessionID },
+            { signal: AbortSignal.timeout(5_000) },
+          )).interrupted),
+      },
       prompt: (params: PromptParams) =>
         run(async () => {
           await admitPrompt(params);
@@ -657,6 +764,17 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
         run(async () =>
           (await client.session.diff({ sessionID: params.sessionID })).map(toV1FileDiff),
         ),
+      dashboardDiff: (sessionID: string) => run(() => readDashboardDiff(sessionID)),
+      latestLocationChange: (sessionID: string) =>
+        run(async () => {
+          const { data: [change] } = await client.message.list({
+            sessionID, type: "location-switched", order: "desc", limit: 1,
+          });
+          if (change && change.type !== "location-switched") {
+            throw new Error("OpenCode returned a non-location message for the dashboard checkpoint");
+          }
+          return change?.id ?? null;
+        }),
       fork: (params: { sessionID: string; messageID?: string }) =>
         run(async () =>
           toV1Session(
@@ -722,28 +840,33 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
     question: {
       list: (params?: { directory?: string }) =>
         run(async () => {
+          const { forms } = getEventState();
           const result = await client.form.list(location(params?.directory));
           return result.data.map((form) => {
-            rememberForm(form);
+            forms.set(form.id, form);
             return toV1Question(form);
           });
         }),
       reply: (params: { requestID: string; answers?: string[][]; sessionID?: string }) =>
         run(async () => {
-          const form = await findForm(params.requestID, params.sessionID);
+          const state = getEventState();
+          const form = await findForm(state.forms, params.requestID, params.sessionID);
+          if (state !== getEventState()) throw new Error("OpenCode server changed");
           await client.session.form.reply({
             sessionID: form.sessionID,
             formID: form.id,
             answer: toFormAnswer(form, params.answers ?? []),
           });
-          forms.delete(form.id);
+          state.forms.delete(form.id);
           return true;
         }),
       reject: (params: { requestID: string; sessionID?: string }) =>
         run(async () => {
-          const form = await findForm(params.requestID, params.sessionID);
+          const state = getEventState();
+          const form = await findForm(state.forms, params.requestID, params.sessionID);
+          if (state !== getEventState()) throw new Error("OpenCode server changed");
           await client.session.form.cancel({ sessionID: form.sessionID, formID: form.id });
-          forms.delete(form.id);
+          state.forms.delete(form.id);
           return true;
         }),
     },
@@ -796,6 +919,7 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
     permission: {
       list: (params?: { directory?: string }) =>
         run(async () => {
+          const { permissionSessions } = getEventState();
           const result = await client.permission.request.list(location(params?.directory));
           return result.data.map((request) => {
             permissionSessions.set(request.id, request.sessionID);
@@ -809,6 +933,7 @@ export function createV2OpencodeClient(options: V2ClientOptions): OpencodeClient
         sessionID?: string;
       }) =>
         run(async () => {
+          const { permissionSessions } = getEventState();
           const sessionID = params.sessionID ?? permissionSessions.get(params.requestID);
           if (!sessionID) {
             throw new Error(`Unknown permission request: ${params.requestID}`);
