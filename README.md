@@ -150,6 +150,7 @@ opencode-telegram config
 | `/open`           | Add a project by browsing directories                   |
 | `/ls`             | List directory contents, then tap to open or download   |
 | `/settings`       | Change bot settings                                     |
+| `/model`          | Open the model picker                                   |
 | `/rename`         | Rename the current session                              |
 | `/commands`       | Browse, search by name or description, and run custom commands |
 | `/skills`         | Browse, search by name or description, and run OpenCode skills |

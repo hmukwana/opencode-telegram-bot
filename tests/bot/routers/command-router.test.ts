@@ -37,6 +37,7 @@ describe("bot/routers/command-router", () => {
       "help",
       "status",
       "settings",
+      "model",
       "opencode_start",
       "opencode_stop",
       "projects",
