@@ -5,12 +5,10 @@ import {
   selectAgent,
 } from "../../app/services/agent-selection-service.js";
 import { getStoredModel } from "../../app/services/model-selection-service.js";
-import { formatVariantForButton } from "../../app/services/variant-selection-service.js";
 import { getAgentDisplayName } from "../../app/types/agent.js";
 import { logger } from "../../utils/logger.js";
 import { t } from "../../i18n/index.js";
 import { failure, switched } from "./feedback.js";
-import { createMainKeyboard } from "../keyboards/main-reply-keyboard.js";
 import { clearActiveInlineMenu, ensureActiveInlineMenu } from "../menus/inline-menu.js";
 
 /**
@@ -68,15 +66,7 @@ export async function handleAgentSelect(ctx: Context, deps: AgentSelectDeps): Pr
       deps.keyboardManager.updateContext(contextInfo.tokensUsed, contextInfo.tokensLimit);
     }
 
-    const state = deps.keyboardManager.getState();
-    const variantName =
-      state?.variantName ?? formatVariantForButton(currentModel.variant || "default");
-    const keyboard = deps.keyboardManager.getKeyboard() ?? createMainKeyboard(
-      agentName,
-      currentModel,
-      contextInfo ?? undefined,
-      variantName,
-    );
+    const keyboard = deps.keyboardManager.getKeyboard();
     const displayName = getAgentDisplayName(agentName);
 
     clearActiveInlineMenu("agent_selected", deps);

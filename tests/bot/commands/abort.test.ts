@@ -252,7 +252,7 @@ describe("bot/commands/abort", () => {
   });
 
   it.each(["paused", "failed"] as const)(
-    "sends the final abort result with the accepted goal row when the pause is %s",
+    "sends the final abort result without a reply keyboard when the pause is %s",
     async (outcome) => {
       mocked.currentSession = { id: "session-1", title: "Session", directory: "D:/repo" };
       const goal = {
@@ -296,15 +296,10 @@ describe("bot/commands/abort", () => {
       expect(ctx.reply).toHaveBeenNthCalledWith(
         2,
         expect.stringContaining(t("stop.success")),
-        expect.objectContaining({
-          reply_markup: expect.objectContaining({ keyboard: expect.any(Array) }),
-        }),
+        {},
       );
-      const markup = ctx.reply.mock.calls[1]?.[1] as {
-        reply_markup: { keyboard: Array<Array<{ text: string }>> };
-      };
-      expect(markup.reply_markup.keyboard[0]?.[1]?.text).toBe(
-        outcome === "paused" ? "▶ Continue" : "⏸ Pause",
+      expect(container.keyboardManager.getGoalLabels()[1]).toContain(
+        outcome === "paused" ? "Continue" : "Pause",
       );
       expect(api.editMessageText).not.toHaveBeenCalled();
       expect(api.deleteMessage).toHaveBeenCalledExactlyOnceWith(777, 88);

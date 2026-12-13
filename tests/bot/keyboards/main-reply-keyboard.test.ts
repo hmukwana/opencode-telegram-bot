@@ -140,9 +140,7 @@ describe("bot/keyboards/main-reply-keyboard", () => {
       await vi.advanceTimersByTimeAsync(1000);
 
       expect(sendMessage).toHaveBeenCalledExactlyOnceWith(42, "✏️ Session renamed: “Latest”", {
-        reply_markup: expect.objectContaining({
-          keyboard: expect.arrayContaining([[{ text: "📋 [repo] Latest" }]]),
-        }),
+        reply_markup: { remove_keyboard: true },
       });
       manager.scheduleDashboardTitleUpdate(42);
       await manager.sendKeyboardUpdate(42);
@@ -159,7 +157,7 @@ describe("bot/keyboards/main-reply-keyboard", () => {
   it.each([
     { connection: { revision: 0, pid: undefined }, status: "No session selected" },
     { connection: null, status: "⚠️ Could not connect to OpenCode" },
-  ])("reports startup with $status and attaches the keyboard", async ({ connection, status }) => {
+  ])("reports startup with $status and removes the keyboard", async ({ connection, status }) => {
     const manager = new KeyboardManager();
     const sendMessage = vi.fn();
     manager.initialize({ sendMessage } as unknown as Api, 42);
@@ -168,9 +166,7 @@ describe("bot/keyboards/main-reply-keyboard", () => {
     await manager.sendStartupUpdate(42, { checkedAt: 1, connection }, () => false);
 
     expect(sendMessage).toHaveBeenCalledExactlyOnceWith(42, `🟢 Bot started\n${status}`, {
-      reply_markup: expect.objectContaining({
-        keyboard: expect.arrayContaining([[{ text: "📋 [No project] No session" }]]),
-      }),
+      reply_markup: { remove_keyboard: true },
     });
   });
 
@@ -191,9 +187,7 @@ describe("bot/keyboards/main-reply-keyboard", () => {
       42,
       "🟢 Bot started\nConnected to session “Latest title”",
       {
-        reply_markup: expect.objectContaining({
-          keyboard: expect.arrayContaining([[{ text: "📋 [repo] Latest title" }]]),
-        }),
+        reply_markup: { remove_keyboard: true },
       },
     );
   });

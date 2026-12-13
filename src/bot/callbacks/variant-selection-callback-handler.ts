@@ -3,14 +3,12 @@ import type { AppContainer } from "../../app/bootstrap/app-container.js";
 import { getStoredAgent, resolveProjectAgent } from "../../app/services/agent-selection-service.js";
 import { getStoredModel } from "../../app/services/model-selection-service.js";
 import {
-  formatVariantForButton,
   formatVariantForDisplay,
   setCurrentVariant,
 } from "../../app/services/variant-selection-service.js";
 import { logger } from "../../utils/logger.js";
 import { t } from "../../i18n/index.js";
 import { failure, notify, switched } from "./feedback.js";
-import { createMainKeyboard } from "../keyboards/main-reply-keyboard.js";
 import { clearActiveInlineMenu, ensureActiveInlineMenu } from "../menus/inline-menu.js";
 
 /**
@@ -82,13 +80,7 @@ export async function handleVariantSelect(ctx: Context, deps: VariantSelectDeps)
       deps.keyboardManager.updateContext(contextInfo.tokensUsed, contextInfo.tokensLimit);
     }
 
-    const variantName = formatVariantForButton(variantId);
-    const keyboard = deps.keyboardManager.getKeyboard() ?? createMainKeyboard(
-      currentAgent,
-      updatedModel,
-      contextInfo ?? undefined,
-      variantName,
-    );
+    const keyboard = deps.keyboardManager.getKeyboard();
 
     // Send confirmation message with updated keyboard
     const displayName = formatVariantForDisplay(variantId);

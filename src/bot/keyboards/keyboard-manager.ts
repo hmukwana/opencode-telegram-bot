@@ -1,6 +1,5 @@
 import { GrammyError, type Api } from "grammy";
-import { createMainKeyboard } from "./main-reply-keyboard.js";
-import { getQueuedPromptButtonLabels } from "./queued-prompt-button.js";
+import { removeKeyboard } from "./main-reply-keyboard.js";
 import { getStoredAgent } from "../../app/services/agent-selection-service.js";
 import { getStoredModel } from "../../app/services/model-selection-service.js";
 import { formatVariantForButton } from "../../app/services/variant-selection-service.js";
@@ -158,25 +157,6 @@ export class KeyboardManager {
     return this.state?.contextInfo ?? null;
   }
 
-  /**
-   * Build keyboard with current state
-   */
-  private buildKeyboard() {
-    if (!this.state) {
-      logger.warn("[KeyboardManager] Cannot build keyboard: not initialized");
-      // Return a minimal keyboard as fallback
-      return createMainKeyboard("build", { providerID: "", modelID: "" }, undefined);
-    }
-    return createMainKeyboard(
-      this.state.currentAgent,
-      this.state.currentModel,
-      this.state.contextInfo ?? undefined,
-      this.state.variantName,
-      getQueuedPromptButtonLabels(),
-      this.getGoalLabels(),
-    );
-  }
-
   /** The startup notice carries any selection changes made by the initial restore. */
   public beginStartup(): void {
     this.startupNotice = { kind: "collecting" };
@@ -262,7 +242,7 @@ export class KeyboardManager {
   /** Keep a rejected notice pending when it can safely be sent again. */
   private async tryConnectionNotice(api: Api, chatId: number, text: string): Promise<boolean> {
     try {
-      await api.sendMessage(chatId, text, { reply_markup: this.buildKeyboard() });
+      await api.sendMessage(chatId, text, { reply_markup: removeKeyboard() });
       return true;
     } catch (error) {
       logger.warn("[KeyboardManager] Failed to send connection notice:", error);
@@ -326,7 +306,7 @@ export class KeyboardManager {
   ): Promise<void> {
     return this.enqueueKeyboardTask(chatId, async (api, targetChatId) => {
       const text = getText(getDashboardSelection().session);
-      if (text) await api.sendMessage(targetChatId, text, { reply_markup: this.buildKeyboard() });
+      if (text) await api.sendMessage(targetChatId, text, { reply_markup: removeKeyboard() });
     });
   }
 
@@ -349,15 +329,10 @@ export class KeyboardManager {
   }
 
   /**
-   * Update keyboard without sending a message (for use in existing messages)
-   * Returns undefined if not initialized (caller should handle this)
+   * The reply keyboard is not used; callers attach no reply markup.
    */
   public getKeyboard() {
-    if (!this.state) {
-      logger.warn("[KeyboardManager] Cannot get keyboard: not initialized");
-      return undefined;
-    }
-    return this.buildKeyboard();
+    return undefined;
   }
 
   /**

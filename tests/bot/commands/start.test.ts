@@ -41,6 +41,7 @@ vi.mock("../../../src/app/stores/settings-store.js", () => ({
 
 vi.mock("../../../src/bot/keyboards/main-reply-keyboard.js", () => ({
   createMainKeyboard: mocked.createMainKeyboardMock,
+  removeKeyboard: vi.fn(() => ({ remove_keyboard: true })),
 }));
 
 vi.mock("../../../src/app/services/agent-selection-service.js", () => ({
@@ -135,7 +136,7 @@ describe("bot/commands/start-command", () => {
     expect(mocked.pinnedRefreshContextLimitMock).toHaveBeenCalledTimes(1);
 
     expect(ctx.reply).toHaveBeenCalledWith(t("start.welcome"), {
-      reply_markup: { keyboard: true },
+      reply_markup: { remove_keyboard: true },
     });
   });
 });

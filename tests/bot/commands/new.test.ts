@@ -53,6 +53,7 @@ vi.mock("../../../src/app/services/variant-selection-service.js", () => ({
 
 vi.mock("../../../src/bot/keyboards/main-reply-keyboard.js", () => ({
   createMainKeyboard: vi.fn(() => ({ keyboard: true })),
+  removeKeyboard: vi.fn(() => ({ remove_keyboard: true })),
 }));
 
 vi.mock("../../../src/app/services/attach-service.js", () => ({
@@ -149,7 +150,7 @@ describe("bot/commands/new", () => {
     expect(ctx.reply).toHaveBeenCalledWith(
       t("new.created", { title: "Session Two" }),
       expect.objectContaining({
-        reply_markup: { keyboard: true },
+        reply_markup: { remove_keyboard: true },
       }),
     );
   });

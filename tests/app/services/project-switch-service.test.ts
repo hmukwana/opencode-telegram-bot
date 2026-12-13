@@ -43,6 +43,7 @@ vi.mock("../../../src/app/services/variant-selection-service.js", () => ({
 }));
 vi.mock("../../../src/bot/keyboards/main-reply-keyboard.js", () => ({
   createMainKeyboard: mocked.createMainKeyboardMock,
+  removeKeyboard: vi.fn(() => ({ remove_keyboard: true })),
 }));
 vi.mock("../../../src/utils/logger.js", () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -132,12 +133,12 @@ describe("app/services/project-switch-service", () => {
     expect(mocked.keyboardUpdateMock).toHaveBeenCalledWith(0, 128000);
   });
 
-  it("should return keyboard from createMainKeyboard", async () => {
+  it("should return keyboard removal from createMainKeyboard", async () => {
     const ctx = createCtx();
     const result = await switchTestProject(ctx);
 
-    expect(mocked.createMainKeyboardMock).toHaveBeenCalled();
-    expect(result).toEqual({ keyboard: [[{ text: "mock" }]] });
+    expect(mocked.createMainKeyboardMock).not.toHaveBeenCalled();
+    expect(result).toEqual({ remove_keyboard: true });
   });
 
   it("should pass model variant to formatVariantForButton", async () => {

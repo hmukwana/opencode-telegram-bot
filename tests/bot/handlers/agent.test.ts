@@ -136,8 +136,6 @@ describe("bot agent selection", () => {
 
   it("applies configured settings, confirms with the existing line, and does not open the variant menu", async () => {
     mocked.applyAgentConfiguredSettingsMock.mockResolvedValueOnce(true);
-    const keyboard = { kind: "main" };
-    mocked.createMainKeyboardMock.mockReturnValue(keyboard);
 
     const ctx = mockContext({
       callbackQuery: { data: "agent:plan" },
@@ -148,22 +146,17 @@ describe("bot agent selection", () => {
     expect(result).toBe(true);
     expect(mocked.selectAgentMock).toHaveBeenCalledWith("plan");
     expect(mocked.applyAgentConfiguredSettingsMock).toHaveBeenCalledWith("plan");
-    expect(mocked.createMainKeyboardMock).toHaveBeenCalledWith(
-      "plan",
-      { providerID: "opencode-go", modelID: "kimi", variant: "high" },
-      { tokensUsed: 0, tokensLimit: 200_000 },
-      "💡 High",
-    );
+    expect(mocked.createMainKeyboardMock).not.toHaveBeenCalled();
     expect(mocked.switchedMock).toHaveBeenCalledWith(
       ctx,
       t("agent.changed_message", { name: getAgentDisplayName("plan") }),
-      keyboard,
+      undefined,
     );
     expect(mocked.pinnedRefreshContextLimitMock).toHaveBeenCalledOnce();
     expect(mocked.showVariantMenuAfterModelChangeMock).not.toHaveBeenCalled();
   });
 
-  it("draws the keyboard with the limit of the model the agent applied", async () => {
+  it("refreshes the context limit of the model the agent applied before confirming", async () => {
     mocked.applyAgentConfiguredSettingsMock.mockResolvedValueOnce(true);
     mocked.pinnedGetContextInfoMock.mockReturnValue({ tokensUsed: 10, tokensLimit: 200_000 });
     mocked.pinnedRefreshContextLimitMock.mockImplementation(async () => {
@@ -173,12 +166,7 @@ describe("bot agent selection", () => {
     await handleAgentSelect(mockContext({ callbackQuery: { data: "agent:plan" } }), createDeps());
 
     expect(mocked.keyboardUpdateContextMock).toHaveBeenCalledWith(10, 1_000_000);
-    expect(mocked.createMainKeyboardMock).toHaveBeenCalledWith(
-      "plan",
-      expect.anything(),
-      { tokensUsed: 10, tokensLimit: 1_000_000 },
-      expect.anything(),
-    );
+    expect(mocked.createMainKeyboardMock).not.toHaveBeenCalled();
     expect(defined(mocked.pinnedRefreshContextLimitMock.mock.invocationCallOrder[0])).toBeLessThan(
       defined(mocked.switchedMock.mock.invocationCallOrder[0]),
     );

@@ -230,8 +230,8 @@ describe("guided session goal", () => {
     expect(api.sendMessage).toHaveBeenLastCalledWith(
       1,
       expect.stringContaining("Fix all tests"),
-      expect.objectContaining({
-        reply_markup: expect.objectContaining({ keyboard: expect.any(Array) }),
+      expect.not.objectContaining({
+        reply_markup: expect.anything(),
       }),
     );
     expect(deps.keyboardManager.getGoalLabels()[1]).toContain("Pause");

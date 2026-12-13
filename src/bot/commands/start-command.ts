@@ -1,9 +1,8 @@
 import { Context } from "grammy";
 import type { AppContainer } from "../../app/bootstrap/app-container.js";
-import { createMainKeyboard } from "../keyboards/main-reply-keyboard.js";
+import { removeKeyboard } from "../keyboards/main-reply-keyboard.js";
 import { getStoredAgent } from "../../app/services/agent-selection-service.js";
 import { getStoredModel } from "../../app/services/model-selection-service.js";
-import { formatVariantForButton } from "../../app/services/variant-selection-service.js";
 import { clearSession } from "../../app/services/session-service.js";
 import { clearProject } from "../../app/stores/settings-store.js";
 import { abortCurrentOperation, type AbortCommandDeps } from "./abort-command.js";
@@ -39,7 +38,6 @@ export async function startCommand(ctx: Context, deps: StartCommandDeps): Promis
   // Get current agent, model, and context
   const currentAgent = getStoredAgent();
   const currentModel = getStoredModel();
-  const variantName = formatVariantForButton(currentModel.variant || "default");
   const contextInfo =
     deps.sessionMetricsManager.getContextInfo() ??
     (deps.sessionMetricsManager.getContextLimit() > 0
@@ -52,12 +50,5 @@ export async function startCommand(ctx: Context, deps: StartCommandDeps): Promis
     deps.keyboardManager.updateContext(contextInfo.tokensUsed, contextInfo.tokensLimit);
   }
 
-  const keyboard = createMainKeyboard(
-    currentAgent,
-    currentModel,
-    contextInfo ?? undefined,
-    variantName,
-  );
-
-  await ctx.reply(t("start.welcome"), { reply_markup: keyboard });
+  await ctx.reply(t("start.welcome"), { reply_markup: removeKeyboard() });
 }

@@ -12,8 +12,7 @@ import { ingestSessionInfoForCache } from "../../app/services/session-cache-serv
 import { getCurrentProject, getTtsMode } from "../../app/stores/settings-store.js";
 import { getStoredAgent, resolveProjectAgent } from "../../app/services/agent-selection-service.js";
 import { getStoredModel } from "../../app/services/model-selection-service.js";
-import { formatVariantForButton } from "../../app/services/variant-selection-service.js";
-import { createMainKeyboard } from "../keyboards/main-reply-keyboard.js";
+import { removeKeyboard } from "../keyboards/main-reply-keyboard.js";
 import { stopEventListening } from "../../opencode/events.js";
 import { config } from "../../config.js";
 import { safeBackgroundTask } from "../../utils/safe-background-task.js";
@@ -265,19 +264,10 @@ export async function processUserPrompt(
 
   if (createdNewSession) {
     const currentAgent = await resolveProjectAgent(getStoredAgent());
-    const currentModel = getStoredModel();
     keyboardManager.updateAgent(currentAgent);
-    const contextInfo = keyboardManager.getContextInfo();
-    const variantName = formatVariantForButton(currentModel.variant || "default");
-    const keyboard = createMainKeyboard(
-      currentAgent,
-      currentModel,
-      contextInfo ?? undefined,
-      variantName,
-    );
 
     await ctx.reply(t("bot.session_created", { title: formatSessionTitle(currentSession.title) }), {
-      reply_markup: keyboard,
+      reply_markup: removeKeyboard(),
     });
   }
 

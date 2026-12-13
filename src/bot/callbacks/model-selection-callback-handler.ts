@@ -10,13 +10,11 @@ import {
   searchModels,
   selectModel,
 } from "../../app/services/model-selection-service.js";
-import { formatVariantForButton } from "../../app/services/variant-selection-service.js";
 import { formatModelForDisplay } from "../../app/types/model.js";
 import type { FavoriteModel, ModelInfo, ProviderInfo } from "../../app/types/model.js";
 import { logger } from "../../utils/logger.js";
 import { t } from "../../i18n/index.js";
 import { cancelMenu, failure, switched } from "./feedback.js";
-import { createMainKeyboard } from "../keyboards/main-reply-keyboard.js";
 import {
   appendInlineMenuCancelButton,
   clearActiveInlineMenu,
@@ -453,13 +451,7 @@ async function applyModelSelectionAndNotify(
     deps.keyboardManager.updateContext(contextInfo.tokensUsed, contextInfo.tokensLimit);
   }
 
-  const variantName = formatVariantForButton(modelInfo.variant || "default");
-  const keyboard = deps.keyboardManager.getKeyboard() ?? createMainKeyboard(
-    currentAgent,
-    modelInfo,
-    contextInfo ?? undefined,
-    variantName,
-  );
+  const keyboard = deps.keyboardManager.getKeyboard();
   const displayName = formatModelForDisplay(modelInfo.providerID, modelInfo.modelID);
 
   await switched(ctx, t("model.changed_message", { name: displayName }), keyboard);

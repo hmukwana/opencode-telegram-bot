@@ -7,9 +7,7 @@ import type { SessionInfo } from "../../app/types/session.js";
 import { ingestSessionInfoForCache } from "../../app/services/session-cache-service.js";
 import { getCurrentProject } from "../../app/stores/settings-store.js";
 import { getStoredAgent, resolveProjectAgent } from "../../app/services/agent-selection-service.js";
-import { getStoredModel } from "../../app/services/model-selection-service.js";
-import { formatVariantForButton } from "../../app/services/variant-selection-service.js";
-import { createMainKeyboard } from "../keyboards/main-reply-keyboard.js";
+import { removeKeyboard } from "../keyboards/main-reply-keyboard.js";
 import { isForegroundBusy } from "../../app/services/run-control-service.js";
 import { replyBusyBlocked } from "../messages/busy-blocked-renderer.js";
 import { logger } from "../../utils/logger.js";
@@ -83,21 +81,11 @@ export async function newCommand(ctx: CommandContext<Context>, deps: NewCommandD
       sessionCreated: true,
     });
 
-    // Get current state for keyboard
     const currentAgent = await resolveProjectAgent(getStoredAgent());
-    const currentModel = getStoredModel();
     deps.keyboardManager.updateAgent(currentAgent);
-    const contextInfo = deps.keyboardManager.getContextInfo();
-    const variantName = formatVariantForButton(currentModel.variant || "default");
-    const keyboard = createMainKeyboard(
-      currentAgent,
-      currentModel,
-      contextInfo ?? undefined,
-      variantName,
-    );
 
     await ctx.reply(t("new.created", { title: formatSessionTitle(session.title) }), {
-      reply_markup: keyboard,
+      reply_markup: removeKeyboard(),
     });
   } catch (error) {
     logger.error("[Bot] Error creating session:", error);

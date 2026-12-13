@@ -128,10 +128,7 @@ describe("bot variant selection", () => {
     mocked.pinnedRefreshContextLimitMock.mockResolvedValue(undefined);
   });
 
-  it("publishes the keyboard after a successful variant pick", async () => {
-    const keyboard = { kind: "main" };
-    mocked.createMainKeyboardMock.mockReturnValue(keyboard);
-
+  it("confirms a successful variant pick without a keyboard", async () => {
     const ctx = mockContext({
       callbackQuery: { data: "variant:low" },
     });
@@ -140,10 +137,11 @@ describe("bot variant selection", () => {
 
     expect(result).toBe(true);
     expect(mocked.setCurrentVariantMock).toHaveBeenCalledWith("low");
+    expect(mocked.createMainKeyboardMock).not.toHaveBeenCalled();
     expect(mocked.switchedMock).toHaveBeenCalledWith(
       ctx,
       t("variant.changed_message", { name: "Low" }),
-      keyboard,
+      undefined,
     );
   });
 
